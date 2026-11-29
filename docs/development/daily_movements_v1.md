@@ -159,7 +159,9 @@ date, description, category and funds time stay attached to that draft.
 An unknown funds time continues through the standard opening-balance
 judgment. An `opening_coverage` reply after an accepted payment can supply
 only the complete coverage choice. This remains true after earlier coverage
-answers or a replacement payment. The delivered subject must match the
+answers, a replacement payment, or a separately authenticated draft edit. An
+explicit edit updates the authorized fields and account. Later opening
+answers preserve those latest fields. The delivered subject must match the
 account definition, observed opening reference, money and funds time at the
 proposal cut. Build this subject with `coverage_subject(values, account,
 payment_opening=True)`. It binds a voided opening's reference when that is
@@ -172,21 +174,29 @@ question leave the proposal as it was. An independently authenticated
 
 If the selected account definition becomes stale or disappears before
 posting, `DailyMovementServiceV1.expense_payment_reask_v1(source_id, expected_proposal_version)`
-returns the exact current proposal reference, the original draft fields, the
-obsolete selected `{account_ref, currency}` and the current account inventory.
+returns the exact current proposal reference, the latest authorized expense-side
+draft fields, the obsolete selected `{account_ref, currency}` and the current
+account inventory. After an explicit edit, the replacement uses the edited
+expense fields. The new reply supplies the account and actual debit, and any
+coverage for the previous account must be resolved against the new one.
 The keys are `proposal`, `draft_fields`, `previous_account` and `accounts`.
 The version must match the unfinished proposal. The method returns null when
 there is no obsolete selection. The authenticated adapter can reconstruct
 the same material with `expense_payment_reask_material_v1` using its
 recorded proposal version and ledger prefix. A replacement `expense_payment`
-question links the current proposal and original draft, uses a newer question
+question links the current proposal and authorized draft, uses a newer question
 version with a new verified delivery, and offers the current accounts. The
 ordinary create-proposal entry consumes the new exact reply. Prior proposals,
 questions and replies remain available for audit.
 
 Only a separate confirmation of the complete new card creates a fact. Audit
 revalidates original delivery, reply and predecessor proposals and prevents
-reuse of any earlier clarification evidence as the confirmation.
+reuse of any earlier linked instruction or clarification evidence as the
+confirmation. The same payment authority applies after an explicit edit
+because an opening answer authorizes only coverage for the previously agreed
+payment. The protected audit derives this history once per audit view from
+bounded proposal rows and authenticates each proposal through its normal
+evidence checks.
 
 A pending `movement_correct` proposal missing only `opening_coverage` may use
 `finance-daily-movement-instruction-link-v2` inside the existing verified

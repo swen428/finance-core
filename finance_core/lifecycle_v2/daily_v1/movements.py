@@ -1,6 +1,8 @@
 """Admitted ordinary income/expense lifecycle with one protected finalization."""
 
-from dataclasses import asdict
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from types import MappingProxyType
 
 from ..contracts import (
     CommitReceipt,
@@ -299,36 +301,145 @@ def _require_initial_payment_draft(previous, fields, missing):
         raise LifecycleError("Account question differs from the previous incomplete draft")
 
 
-def _payment_links(conn, source_id, version, *, across_edits=False, _rows=None):
-    """Read the bounded protected history newest first, stopping at an explicit edit."""
+@dataclass(frozen=True, slots=True)
+class _PaymentAuthority:
+    question_version: int
+    delivery_id: str
+    fields_json: str
+    draft_json: str
+    account_json: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PaymentHistory:
+    authority: Mapping[int, _PaymentAuthority]
+    evidence_version: Mapping[str, int]
+
+
+_EMPTY_PAYMENT_HISTORY = _PaymentHistory(MappingProxyType({}), MappingProxyType({}))
+
+
+def _clarification_evidence_ids(link):
+    refs = (
+        link["target"]["source_instruction_ref"],
+        link["target"]["instruction_ref"],
+        link["association_ref"],
+    )
+    question = link["question"]
+    if question is not None:
+        refs += (question["delivery_ref"],)
+    return tuple(ref["evidence_id"] for ref in refs)
+
+
+def _edited_payment_authority(sealed, previous):
+    fields = without_coverage(decode_command(sealed["observation"]["raw_proposal"])["fields"])
+    selected = next(
+        (
+            item["values"]
+            for item in sealed["expected"]["accounts"]
+            if item["values"]["account"]["account_id"] == fields.get("account_id")
+        ),
+        None,
+    )
+    account = (
+        {"account_ref": asdict(account_ref(selected)), "currency": selected["account"]["currency"]}
+        if selected is not None
+        else None
+    )
+    return _PaymentAuthority(
+        previous.question_version,
+        previous.delivery_id,
+        canonical(fields),
+        canonical({**fields, "account_id": None, "account_amount": None}),
+        canonical(account) if account is not None else None,
+    )
+
+
+def _build_payment_history(rows):
+    if len(rows) > MAX_PROPOSALS:
+        raise LifecycleError("complete_read_limit_exceeded")
+    authority = {}
+    evidence_version = {}
+    current = None
+    for row in rows:
+        version = row["version"]
+        sealed = strict_json(row["observation_json"])
+        if sealed.get("format") == OBSERVATION_FORMAT:
+            link = strict_json(sealed["expected"]["instruction_link"]["link_json"])
+            question = link["question"]
+            if link["format"] == EXPENSE_PAYMENT_LINK:
+                subject = question["subject"]
+                account, fields = expense_payment_terms(subject)
+                current = _PaymentAuthority(
+                    question["question_version"],
+                    question["delivery_ref"]["evidence_id"],
+                    canonical(without_coverage(fields)),
+                    canonical(subject["draft_fields"]),
+                    canonical(account),
+                )
+            elif (
+                current is not None
+                and link["target"]["command_kind"] == "movement_create"
+                and (
+                    link["mode"] == "direct_targeted_instruction"
+                    or (question is not None and question["purpose"] == "account_selection")
+                )
+            ):
+                # An opening-only answer never replaces the authorized draft.
+                current = _edited_payment_authority(sealed, current)
+            for identity in _clarification_evidence_ids(link):
+                evidence_version.setdefault(identity, version)
+        if current is not None:
+            authority[version] = current
+    return _PaymentHistory(MappingProxyType(authority), MappingProxyType(evidence_version))
+
+
+def _audit_payment_histories(rows):
+    # Inspect legacy rows for the marker without decoding unrelated proposals.
+    relevant = {
+        row["source_id"]
+        for row in rows
+        if row["version"] > 1 and EXPENSE_PAYMENT_LINK in row["observation_json"]
+    }
+    groups = {source_id: [] for source_id in relevant}
+    for row in rows:
+        if row["version"] > 1 and row["source_id"] in relevant:
+            groups[row["source_id"]].append(row)
+    return MappingProxyType(
+        {
+            source_id: _build_payment_history(sorted(group, key=lambda row: row["version"]))
+            for source_id, group in groups.items()
+        }
+    )
+
+
+def _payment_history(conn, source_id, version, *, _rows=None):
     if version > MAX_PROPOSALS:
         raise LifecycleError("complete_read_limit_exceeded")
-    links = []
-    has_payment = False
-    for number in range(version, 1, -1):
-        row = _proposal_version(conn, source_id, number, _rows=_rows)
-        if row is None:
-            raise LifecycleError("Movement supplement lacks its predecessor proposal")
-        sealed = strict_json(row["observation_json"])
-        if sealed.get("format") != OBSERVATION_FORMAT:
-            if across_edits:
-                continue
-            break
-        link = strict_json(sealed["expected"]["instruction_link"]["link_json"])
-        question = link["question"]
-        payment = link["format"] == EXPENSE_PAYMENT_LINK
-        if payment or (question is not None and question["purpose"] == "opening_coverage"):
-            links.append(link)
-            has_payment |= payment
-        elif not across_edits:
-            break
-    return links if has_payment else []
-
-
-def _latest_payment_question(links):
-    return next(
-        (link["question"] for link in links if link["format"] == EXPENSE_PAYMENT_LINK),
-        None,
+    if version < 2:
+        return _EMPTY_PAYMENT_HISTORY
+    if _rows is not None:
+        histories = _rows.daily_projection(
+            conn,
+            "expense_payment_history",
+            EXPENSE_PAYMENT_LINK,
+            None,
+            None,
+            lambda: _audit_payment_histories(_rows.table(conn, "proposals")),
+        )
+        return histories.get(source_id, _EMPTY_PAYMENT_HISTORY)
+    if not conn.execute(
+        "SELECT 1 FROM l2_proposals WHERE source_id=? AND version BETWEEN 2 AND ?"
+        " AND instr(observation_json, ?) > 0 LIMIT 1",
+        (source_id, version, EXPENSE_PAYMENT_LINK),
+    ).fetchone():
+        return _EMPTY_PAYMENT_HISTORY
+    return _build_payment_history(
+        conn.execute(
+            "SELECT version,observation_json FROM l2_proposals"
+            " WHERE source_id=? AND version BETWEEN 2 AND ? ORDER BY version LIMIT ?",
+            (source_id, version, MAX_PROPOSALS + 1),
+        ).fetchall()
     )
 
 
@@ -366,17 +477,20 @@ def expense_payment_reask_material_v1(
         (source_id, before_seq, before_seq),
     ).fetchone():
         return None
-    question = _latest_payment_question(_payment_links(conn, source_id, expected_proposal_version))
-    if question is None:
+    history = _payment_history(conn, source_id, expected_proposal_version)
+    authority = history.authority.get(expected_proposal_version)
+    if authority is None or authority.account_json is None:
         return None
-    subject = question["subject"]
-    selected, _ = expense_payment_terms(subject)
+    draft = strict_json(authority.draft_json)
+    if draft.get("kind") != "expense":
+        return None
+    selected = strict_json(authority.account_json)
     accounts = account_inventory(conn, before_seq)
     if _payment_account_current(accounts, selected):
         return None
     return {
         "proposal": _pending_view(current)["proposal"],
-        "draft_fields": subject["draft_fields"],
+        "draft_fields": draft,
         "previous_account": selected,
         "accounts": accounts,
     }
@@ -385,36 +499,42 @@ def expense_payment_reask_material_v1(
 def _compile_movement_proposal(conn, command, expected, *, _rows=None):
     link = strict_json(expected.instruction_link["link_json"])
     question = link["question"]
-    if expected.command_kind != "movement_create" or question is None:
+    if (
+        expected.command_kind != "movement_create"
+        or question is None
+        or question["purpose"] not in {"expense_payment", "opening_coverage"}
+    ):
         return compile_proposal(command, expected)
     version = expected.expected_proposal_version
-    links = _payment_links(conn, expected.source_id, version, _rows=_rows)
-    previous_question = _latest_payment_question(links)
+    history = _payment_history(conn, expected.source_id, version, _rows=_rows)
+    authority = history.authority.get(version)
     if link["format"] == EXPENSE_PAYMENT_LINK:
         draft = question["subject"]["draft_fields"]
-        if previous_question is None:
+        if authority is None or authority.account_json is None:
             previous = _proposal_version(conn, expected.source_id, version, _rows=_rows)
             _require_initial_payment_draft(previous, draft, list(EXPENSE_PAYMENT_MISSING))
         else:
-            payment = previous_question["subject"]
-            selected, _ = expense_payment_terms(payment)
+            selected = strict_json(authority.account_json)
             if _payment_account_current(expected.accounts, selected):
                 raise LifecycleError("Payment reask requires an obsolete selected account")
-            if canonical(draft) != canonical(payment["draft_fields"]):
-                raise LifecycleError("Payment reask must retain the original expense draft")
-            if (
-                question["question_version"] <= previous_question["question_version"]
-                or question["delivery_ref"]["evidence_id"]
-                == previous_question["delivery_ref"]["evidence_id"]
-            ):
-                raise LifecycleError("Payment reask requires a newer separate question delivery")
-    opening = previous_question is not None and question["purpose"] == "opening_coverage"
+            if canonical(draft) != authority.draft_json:
+                raise LifecycleError(
+                    "Payment reask must retain the latest authorized expense draft"
+                )
+        if authority is not None and (
+            question["question_version"] <= authority.question_version
+            or question["delivery_ref"]["evidence_id"] == authority.delivery_id
+        ):
+            raise LifecycleError("Payment reask requires a newer separate question delivery")
+    opening = authority is not None and question["purpose"] == "opening_coverage"
     if opening:
-        selected, paid_fields = expense_payment_terms(previous_question["subject"])
-        if command["reason_span"] is not None or canonical(
-            without_coverage(command["fields"])
-        ) != canonical(without_coverage(paid_fields)):
+        if command["reason_span"] is not None or (
+            canonical(without_coverage(command["fields"])) != authority.fields_json
+        ):
             raise LifecycleError("Expense payment opening reply can only supply coverage")
+        if authority.account_json is None:
+            raise LifecycleError("Expense payment opening reply requires an authorized account")
+        selected = strict_json(authority.account_json)
         if question["subject"]["account_ref"] != selected["account_ref"]:
             raise LifecycleError("Opening reply differs from the offered payment account version")
     values = compile_proposal(command, expected, payment_opening=opening)
@@ -524,20 +644,14 @@ def reuses_supplement_evidence(service, conn, expected, action_evidence_id, *, _
 
         original = verify_original_proposal(service, conn, prior, _rows=_rows)
         link = strict_json(original.instruction_link["link_json"])
-    prior_payments = _payment_links(
-        conn, expected.source_id, expected.expected_proposal_version, across_edits=True, _rows=_rows
-    )
-    if link["format"] == EXPENSE_PAYMENT_LINK or prior_payments:
-        for clarification in (link, *prior_payments):
-            references = [
-                clarification["target"]["source_instruction_ref"],
-                clarification["target"]["instruction_ref"],
-                clarification["association_ref"],
-            ]
-            if clarification["question"] is not None:
-                references.append(clarification["question"]["delivery_ref"])
-            if any(action_evidence_id == ref["evidence_id"] for ref in references):
-                return True
+    version = expected.expected_proposal_version
+    history = _payment_history(conn, expected.source_id, version, _rows=_rows)
+    if link["format"] == EXPENSE_PAYMENT_LINK or version in history.authority:
+        prior_version = history.evidence_version.get(action_evidence_id)
+        if (prior_version is not None and prior_version <= version) or (
+            action_evidence_id in _clarification_evidence_ids(link)
+        ):
+            return True
     return link["format"] == TARGET_SELECTION_LINK and action_evidence_id in {
         link["target"]["instruction_ref"]["evidence_id"],
         link["association_ref"]["evidence_id"],

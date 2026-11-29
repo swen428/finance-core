@@ -1337,15 +1337,53 @@ def test_expense_payment_remains_locked_after_opening_and_rejects_stale_coverage
     edited = api.propose_movement_create(
         source.source_id, "explicit-edit", 4, "explicit-edit", reply_evidence_id="explicit-edit"
     )
-    assert (
-        api.prepare_review(edited.proposal_id, 5).material["after_values"]["description"]
-        == "Train ticket"
+    port.remember_movement_proposal(edited)
+    edited_command = port.commands["explicit-edit"]
+
+    reverted = port.register_opening_question(
+        ledger.binding,
+        source.source_id,
+        "revert-edited-expense",
+        opening_subject(paid["fields"], reader.get_account(account), payment_opening=True),
     )
+    answer_payment_opening(port, reverted, paid, "revert-in-coverage")
+    with pytest.raises(LifecycleError, match="can only supply coverage"):
+        api.propose_movement_create(
+            source.source_id,
+            "revert-in-coverage",
+            5,
+            "revert-in-coverage",
+            reply_evidence_id="revert-in-coverage",
+        )
+    latest = port.register_opening_question(
+        ledger.binding,
+        source.source_id,
+        "coverage-after-edit",
+        opening_subject(
+            edited_command["fields"], reader.get_account(account), payment_opening=True
+        ),
+    )
+    answer_payment_opening(port, latest, edited_command, "authorized-coverage")
+    revised = api.propose_movement_create(
+        source.source_id,
+        "authorized-coverage",
+        5,
+        "authorized-coverage",
+        reply_evidence_id="authorized-coverage",
+    )
+    card = api.prepare_review(revised.proposal_id, 6)
+    assert card.material["after_values"]["description"] == "Train ticket"
+    api.record_delivery(card.review_id, "after-edit-delivery")
+    with pytest.raises(LifecycleError, match="action"):
+        api.confirm(card.review_id, "explicit-edit", "edit-reply-is-not-confirmation")
+    api.confirm(card.review_id, "after-edit-confirmation", "after-edit-confirmation")
+    assert reader.collect().expense_by_currency == (("JPY", "1000"),)
 
 
-def test_expense_payment_reasks_after_rename_and_reopens_two_account_proof(live):
+def test_expense_payment_reasks_after_rename_and_reopens_two_account_proof(live, monkeypatch):
     from finance_core.instance_admission import acquire_production_owner
     from finance_core.lifecycle_v2 import LedgerService
+    from finance_core.lifecycle_v2.daily_v1 import movements
     from finance_core.lifecycle_v2.daily_v1.movements import expense_payment_reask_material_v1
 
     ledger, port, daily, api, reader, account, source, expense, _, old_question = payment_draft(
@@ -1373,36 +1411,59 @@ def test_expense_payment_reasks_after_rename_and_reopens_two_account_proof(live)
     )
     port.remember_movement_proposal(payment)
     assert api.expense_payment_reask_v1(source.source_id, 2) is None
-    change(
-        port, daily, reader.get_account(account), "account_rename", {"name": "Renamed"}, "rename"
+    port.add_source(
+        "switch-before-reask",
+        "Change this to Train ticket, JPY 1100, and deduct SGD 9.50 from the second account",
     )
-    context = api.expense_payment_reask_v1(source.source_id, 2)
-    assert context["proposal"] == asdict(payment)
-    assert context["draft_fields"] == expense["fields"]
-    assert context["previous_account"] == old_question["subject"]["offered_accounts"][0]
+    port.register_movement_instruction(ledger.binding, source.source_id, "switch-before-reask")
+    edited_fields = {
+        **expense["fields"],
+        "description": "Train ticket",
+        "original_amount": "1100",
+        "account_id": other,
+        "account_amount": "9.50",
+    }
+    port.commands["switch-before-reask"] = {**expense, "fields": edited_fields}
+    edited = api.propose_movement_create(
+        source.source_id,
+        "switch-before-reask",
+        2,
+        "switch-before-reask",
+        reply_evidence_id="switch-before-reask",
+    )
+    port.remember_movement_proposal(edited)
+    assert api.expense_payment_reask_v1(source.source_id, 3) is None
+    previous = {"account_ref": asdict(reader.get_account(other).account_ref), "currency": "SGD"}
+    change(port, daily, reader.get_account(other), "account_rename", {"name": "Renamed"}, "rename")
+    context = api.expense_payment_reask_v1(source.source_id, 3)
+    assert context["proposal"] == asdict(edited)
+    assert context["draft_fields"] == {**edited_fields, "account_id": None, "account_amount": None}
+    assert context["previous_account"] == previous
     assert len(context["accounts"]) == 2
     with api._read() as (_, conn):
         before_seq = conn.execute("SELECT MAX(seq)+1 FROM l2_events").fetchone()[0]
         assert (
-            expense_payment_reask_material_v1(conn, source.source_id, 2, before_seq=before_seq)
+            expense_payment_reask_material_v1(conn, source.source_id, 3, before_seq=before_seq)
             == context
         )
     with pytest.raises(LifecycleError, match="stale_proposal_version"):
-        api.expense_payment_reask_v1(source.source_id, 1)
+        api.expense_payment_reask_v1(source.source_id, 2)
     options = {
         "draft_fields": context["draft_fields"],
         "offered_accounts": [
             {"account_ref": asdict(reader.get_account(key).account_ref), "currency": "SGD"}
-            for key in (account, other)
+            for key in (other, account)
         ],
     }
     stale_version = port.register_movement_question(
         ledger.binding, source.source_id, "new-delivery-old-version", "expense_payment", options
     )
-    payment_reply(port, stale_version, expense, account, "wrong-version")
+    payment_reply(
+        port, stale_version, {**expense, "fields": context["draft_fields"]}, other, "wrong-version"
+    )
     with pytest.raises(LifecycleError, match="newer separate question"):
         api.propose_movement_create(
-            source.source_id, "wrong-version", 2, "wrong-version", reply_evidence_id="wrong-version"
+            source.source_id, "wrong-version", 3, "wrong-version", reply_evidence_id="wrong-version"
         )
     reply_question = port.register_movement_question(
         ledger.binding, source.source_id, "expense-payment", "expense_payment", options, version=2
@@ -1413,32 +1474,43 @@ def test_expense_payment_reasks_after_rename_and_reopens_two_account_proof(live)
     )
     paid = {
         **expense,
-        "fields": {**expense["fields"], "account_id": other, "account_amount": "8.75"},
+        "fields": {**context["draft_fields"], "account_id": account, "account_amount": "8.75"},
     }
     port.commands["new-paid"] = paid
     reselected = api.propose_movement_create(
-        source.source_id, "new-paid", 2, "new-paid", reply_evidence_id="new-paid"
+        source.source_id, "new-paid", 3, "new-paid", reply_evidence_id="new-paid"
     )
-    assert api.expense_payment_reask_v1(source.source_id, 3) is None
+    assert api.expense_payment_reask_v1(source.source_id, 4) is None
     port.remember_movement_proposal(reselected)
     opening_question = port.register_opening_question(
         ledger.binding,
         source.source_id,
         "new-opening",
-        opening_subject(paid["fields"], reader.get_account(other)),
+        opening_subject(paid["fields"], reader.get_account(account)),
     )
     answer_payment_opening(port, opening_question, paid, "open-other")
     complete = api.propose_movement_create(
-        source.source_id, "open-other", 3, "open-other", reply_evidence_id="open-other"
+        source.source_id, "open-other", 4, "open-other", reply_evidence_id="open-other"
     )
-    card = api.prepare_review(complete.proposal_id, 4)
+    card = api.prepare_review(complete.proposal_id, 5)
     api.record_delivery(card.review_id, "card-delivery")
     with pytest.raises(LifecycleError, match="action"):
         api.confirm(card.review_id, "pay", "old-payment-is-not-confirmation")
     receipt = api.confirm(card.review_id, "new-confirmation", "new-confirmation")
-    balances = {b.account_id: b.balance_amount for b in reader.collect().balances}
-    assert balances == {account: "1000.00", other: "491.25"}
-    assert reader.collect().expense_by_currency == (("JPY", "1000"),)
+    projected = []
+    project = movements._audit_payment_histories
+
+    def observe_projection(rows):
+        projected.append(True)
+        return project(rows)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(movements, "_audit_payment_histories", observe_projection)
+        observed = reader.collect()
+    assert projected == [True]
+    balances = {b.account_id: b.balance_amount for b in observed.balances}
+    assert balances == {account: "991.25", other: "500.00"}
+    assert observed.expense_by_currency == (("JPY", "1100"),)
     ledger.owner.close()
     with acquire_production_owner(live[2]) as owner:
         reopened = LedgerService(owner, port, ledger.binding, clock=ledger.clock)
