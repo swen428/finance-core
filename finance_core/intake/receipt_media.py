@@ -1602,10 +1602,7 @@ def _total_fields_from_verified(
     )
     if parser_version is None:
         parser_version = admitted_version
-    elif type(parser_version) is not str or parser_version not in (
-        PARSER_VERSION_MEDIA_FIELDS_V1,
-        admitted_version,
-    ):
+    elif type(parser_version) is not str or parser_version != admitted_version:
         raise MediaIntegrityError("Retained parser version differs from admitted receipt evidence")
     status = (
         ReceiptOcrExtractionStatus.SUCCEEDED

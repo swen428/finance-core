@@ -852,9 +852,13 @@ def test_bilingual_totals_from_verified_tsv_rows(
         )
         == current
     )
+    assert len(worker_calls) == 1
+    monkeypatch.setitem(request, "operation_id", "media_historical")
+    historical_reference = _synthetic_historical_bundle(seam, monkeypatch, version="13.0.0")
+    assert historical_reference is not None
     historical = media.read_retained_media_total_fields_v1(
         evidence,
-        reference,
+        historical_reference,
         expected_original_size=len(raw),
         parser_version=media.PARSER_VERSION_MEDIA_FIELDS_V1,
     )
@@ -862,7 +866,7 @@ def test_bilingual_totals_from_verified_tsv_rows(
     assert historical.fields.amount.value == english_amount
     assert historical.fields.currency.value == english_currency
     assert historical.fields.ambiguity_flags == ()
-    assert len(worker_calls) == 1
+    assert len(worker_calls) == 2
 
 
 @pytest.mark.parametrize(
@@ -2321,6 +2325,16 @@ def test_historical_decoder_profile_is_read_only_without_worker_or_ocr(seam, mon
         processor.read_verified(current.reference).manifest["normalization"]["parameters"]["Pillow"]
         == "13.0.0"
     )
+    assert processor.read_total_fields_v1(current.reference).parser_version == (
+        media.PARSER_VERSION_MEDIA_FIELDS_V2
+    )
+    with pytest.raises(media.MediaIntegrityError, match="Retained parser version differs"):
+        media.read_retained_media_total_fields_v1(
+            evidence,
+            current.reference,
+            expected_original_size=request["expected_source_size"],
+            parser_version=media.PARSER_VERSION_MEDIA_FIELDS_V1,
+        )
 
 
 @pytest.mark.parametrize(

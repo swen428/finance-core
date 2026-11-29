@@ -47,7 +47,11 @@ from tests.test_daily_accounts_lifecycle_v1 import create
 from tests.test_lifecycle_v2_round3_recovery import _fence, _manual_historical_target
 from tests.test_lifecycle_v2_round3_recovery import original as original
 from tests.test_manual_receipt_posting_v1 import _position, _SnapshotReceiptLookup
-from tests.test_receipt_media_v1 import _bilingual_ocr_result, _complete_ocr_result
+from tests.test_receipt_media_v1 import (
+    _bilingual_ocr_result,
+    _complete_ocr_result,
+    _synthetic_historical_bundle,
+)
 from tests.test_receipt_media_v1 import seam as seam
 from tests.test_receipt_review_preparation_v1 import PaymentPort, payment_for_handoff
 
@@ -121,10 +125,14 @@ def test_retained_ocr_expense_rebuilds_exact_fields_with_optional_manual_replies
         ),
     )
     operation = receipt_media_operation_id_v1(port.receipt)
-    reference = processor.process(**(request | {"operation_id": operation})).reference
+    if case == "historical_bilingual":
+        monkeypatch.setitem(request, "operation_id", operation)
+        reference = _synthetic_historical_bundle(seam, monkeypatch, version="13.0.0")
+    else:
+        reference = processor.process(**(request | {"operation_id": operation})).reference
     assert reference is not None
     media_input = {"processor": processor, "reference": reference}
-    if case in {"historical_bilingual", "bilingual_corrected"}:
+    if case == "bilingual_corrected":
         assert processor.read_total_fields_v1(reference).fields.ambiguity_flags == (
             "conflicting_total_candidates",
         )
@@ -219,16 +227,21 @@ def test_retained_ocr_expense_rebuilds_exact_fields_with_optional_manual_replies
     assert origins["amount"] == ("manual" if case in {"no_text", "bilingual_corrected"} else "ocr")
     if port.replies:
         assert live_result.draft.manual.manual_reply == port.replies[0]
-    if case == "historical_bilingual":
-        assert registered.parser_version == PARSER_VERSION_MEDIA_FIELDS_V1
+    if case in {"historical_bilingual", "bilingual_corrected"}:
+        expected_version, mismatched_version = (
+            (PARSER_VERSION_MEDIA_FIELDS_V1, PARSER_VERSION_MEDIA_FIELDS_V2)
+            if case == "historical_bilingual"
+            else (PARSER_VERSION_MEDIA_FIELDS_V2, PARSER_VERSION_MEDIA_FIELDS_V1)
+        )
+        assert registered.parser_version == expected_version
         readback = replace(
             readback,
             history=replace(
                 history,
-                registration=replace(registered, parser_version=PARSER_VERSION_MEDIA_FIELDS_V2),
+                registration=replace(registered, parser_version=mismatched_version),
             ),
         )
-        with pytest.raises(LifecycleError, match="Complete retained receipt whole draft required"):
+        with pytest.raises(LifecycleError, match="OCR evidence cannot be verified"):
             reader.retained_ocr_expense(source.source_id, positions[-1])
         readback = RetainedReceiptOcrEvidenceV1(history, str(live_root))
     assert ledger.reader().full_audit()["fact_version_count"] == 1

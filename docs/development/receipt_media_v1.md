@@ -485,9 +485,9 @@ independent messages with byte-identical images keep separate OCR identities.
 The returned suggestions include their parser evidence and carry no write
 authority. OCR absence or ambiguity remains eligible for manual completion.
 When reopening a signed OCR registration for archive, draft, payment or review
-readback, use its authenticated `parser_version`. A signed `media-fields-v1`
-registration keeps its original interpretation. A `media-fields-v2` registration
-requires an evidence bundle whose verified normalization policy admits it.
+readback, its authenticated `parser_version` must match the verified normalization
+policy. Published no-resize bundles keep `media-fields-v1`. Bundles using
+`large_raster_half_v1` require `media-fields-v2`.
 
 `LedgerReader.receipt_whole_draft_v1` reads those suggestions together with
 authenticated manual replies for that original message. It labels each displayed
