@@ -42,7 +42,12 @@ from tests.daily_account_support_v1 import NOW, command, unknown_time
 from tests.test_daily_accounts_lifecycle_v1 import create
 from tests.test_lifecycle_v2_round3_recovery import _fence, _manual_historical_target
 from tests.test_lifecycle_v2_round3_recovery import original as original
-from tests.test_manual_receipt_posting_v1 import _position, _SnapshotReceiptLookup
+from tests.test_manual_receipt_posting_v1 import (
+    _position,
+    _propose_receipt_change,
+    _register_receipt_change,
+    _SnapshotReceiptLookup,
+)
 from tests.test_receipt_media_v1 import _complete_ocr_result
 from tests.test_receipt_media_v1 import seam as seam
 from tests.test_receipt_review_preparation_v1 import PaymentPort, payment_for_handoff
@@ -192,6 +197,20 @@ def test_retained_ocr_expense_rebuilds_exact_fields_with_optional_manual_replies
     assert ledger.reader().full_audit()["fact_version_count"] == 1
 
     delivery, action = _post_ocr_receipt(ledger, port, source.source_id, positions[-1])
+    if case == "partial":
+        daily = DailyMovementServiceV1(ledger)
+        ledger.clock = lambda: NOW + 20
+        movements = DailyLedgerReaderV1(ledger)
+        target = movements.detail(movements.collect().movements[0].record_id)
+        _register_receipt_change(ledger, port, target, "ocr-correction", "movement_correct")
+        proposal = _propose_receipt_change(
+            daily, port, target, "ocr-correction", "movement_correct"
+        )
+        card = daily.prepare_review(proposal.proposal_id, proposal.version)
+        daily.record_delivery(card.review_id, "ocr-correction-card")
+        daily.confirm(card.review_id, "ocr-correction-approval", "confirm-ocr-correction")
+        assert movements.collect().expense_by_currency == (("SGD", "9.00"),)
+        assert movements.history(target.record_id)[0] == target
     audit = ledger.reader().full_audit()
 
     snapshot = tmp_path / "retained-ocr.sqlite"
@@ -379,6 +398,33 @@ def _verify_activated_receipt(
             restored.reader().full_audit()
         port.receipt_retained_ocr_history_v1 = original_read
 
+        active_port.receipt = port.receipt
+        active_port.movement_latest[source_id] = port.movement_latest[source_id]
+        restored.clock = lambda: NOW + 20
+        current_reader = DailyLedgerReaderV1(restored)
+        current = current_reader.detail(view.movements[0].record_id)
+        ref = _register_receipt_change(
+            restored,
+            active_port,
+            current,
+            "restored-void",
+            "movement_void",
+            generation=ledger.binding.generation,
+        )
+        expected = daily.expected_movement_change(
+            current.record_id, current.fact_ref, "restored-void", "movement_void"
+        )
+        assert ref["generation"] == ledger.binding.generation != expected.binding.generation
+        proposal = _propose_receipt_change(
+            daily, active_port, current, "restored-void", "movement_void"
+        )
+        card = daily.prepare_review(proposal.proposal_id, proposal.version)
+        daily.record_delivery(card.review_id, "restored-void-card")
+        daily.confirm(card.review_id, "restored-void-approval", "confirm-restored-void")
+        assert current_reader.collect().balances[0].balance_amount == "100.00"
+        assert current_reader.history(current.record_id)[0] == current
+        assert restored.reader().receipt_source_v1(source_id) == port.receipt
+
     target.close()
 
 
@@ -437,6 +483,7 @@ def _post_ocr_receipt(ledger, port, source_id, fields_reply):
     )
     confirmed = daily.confirm(card.review_id, action.evidence_id, "confirm-ocr-receipt")
     assert daily.confirm(card.review_id, action.evidence_id, "confirm-ocr-receipt") == confirmed
+    port.remember_movement_proposal(proposed)
     after = DailyLedgerReaderV1(ledger).collect()
     assert len(after.movements) == 1
     assert after.expense_by_currency == (("SGD", "8.00"),)

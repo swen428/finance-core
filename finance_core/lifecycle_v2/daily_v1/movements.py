@@ -1,5 +1,6 @@
 """Admitted ordinary income/expense lifecycle with one protected finalization."""
 
+import json
 from dataclasses import asdict
 
 from ..contracts import (
@@ -12,7 +13,8 @@ from ..contracts import (
     canonical,
     digest,
 )
-from ..service import _event, _fact_material, _id, _row
+from ..historical_evidence_v1 import _active_scope
+from ..service import _RECEIPT_CAPTURE, _capture_payload, _event, _fact_material, _id, _row
 from ._impacts_v1 import (
     account_inventory,
     movement_review_effects,
@@ -26,7 +28,6 @@ from .accounts import (
     _audit,
     _fingerprint,
     _require_current,
-    _require_current_authority,
     _require_fact_capacity,
     _require_prefix,
     _review_dto,
@@ -55,11 +56,13 @@ from .movement_contracts import (
     MovementInstructionTargetV1,
     VerifiedMovementInstructionLinkV1,
     VerifiedMovementProposalV1,
+    _receipt_change_source_ref,
     compile_proposal,
     decode_command,
     decode_expected,
     decode_instruction_link,
     movement_record_id_v1,
+    receipt_movement_source_ref_v1,
     validate_before,
     validate_movement,
     without_coverage,
@@ -84,12 +87,94 @@ def _pending_view(row):
     }
 
 
-def _instruction_target(binding, source, instruction, record_id, kind, previous, ref):
+def _movement_source(service, conn, source_id, record_id, *, allow_archived, _rows=None):
+    if record_id is not None:
+        row = (
+            _rows.one(conn, "source", source_id)
+            if _rows is not None
+            else _row(conn, "l2_sources", "source_id", source_id)
+        )
+        if row is None:
+            raise LifecycleError("Missing l2_sources identity")
+        if (
+            row["source_key"].startswith("receipt:v1:")
+            and json.loads(_capture_payload(conn, source_id)).get("format") == _RECEIPT_CAPTURE
+        ):
+            with _active_scope(conn, service):
+                source = service._receipt_source(conn, source_id, allow_archived=allow_archived)
+            reference = receipt_movement_source_ref_v1(source, row["generation"])
+            action_id = _receipt_origin_confirmation(conn, row, record_id, _rows=_rows)
+            return row, reference, action_id
+    row = service._source(conn, source_id, allow_archived=allow_archived, _rows=_rows)
+    return row, None, None
+
+
+def _receipt_origin_confirmation(conn, source, record_id, *, _rows=None):
+    from .. import receipt_posting_v1 as receipt_posting
+
+    fact = (
+        _rows.one(conn, "fact_version", record_id, 1)
+        if _rows is not None
+        else _row_version(conn, record_id, 1)
+    )
+    if (
+        fact is None
+        or record_id != _movement_id(source["source_id"])
+        or fact["source_id"] != source["source_id"]
+        or fact["economic_event_id"] != source["source_key"]
+    ):
+        raise LifecycleError("Exact posted receipt expense origin required")
+    values = validate_movement(strict_json(fact["values_json"]))
+    review = (
+        _rows.one(conn, "review", fact["review_id"])
+        if _rows is not None
+        else _row(conn, "l2_reviews", "review_id", fact["review_id"])
+    )
+    if (
+        values["kind"] != "expense"
+        or values["transition"] != "movement_create"
+        or fact["predecessor_sha256"] is not None
+        or fact["fact_sha256"]
+        != digest(
+            _fact_material(record_id, 1, source["source_key"], source["source_id"], values, None)
+        )
+        or review is None
+        or review["expected_version"] != 0
+        or review["record_id"] != record_id
+        or review["values_json"] != fact["values_json"]
+    ):
+        raise LifecycleError("Exact original receipt expense review required")
+    proposal = (
+        _rows.one(conn, "proposal", review["proposal_id"])
+        if _rows is not None
+        else _row(conn, "l2_proposals", "proposal_id", review["proposal_id"])
+    )
+    decision = (
+        _rows.one(conn, "decision_version", record_id, 1)
+        if _rows is not None
+        else conn.execute(
+            "SELECT * FROM l2_decisions WHERE record_id=? AND version=1", (record_id,)
+        ).fetchone()
+    )
+    if (
+        proposal is None
+        or proposal["source_id"] != source["source_id"]
+        or proposal["record_id"] != record_id
+        or strict_json(proposal["observation_json"]).get("format")
+        not in receipt_posting.OBSERVATION_FORMATS
+        or decision is None
+        or decision["review_id"] != fact["review_id"]
+    ):
+        raise LifecycleError("Exact typed receipt proposal and original confirmation required")
+    return decision["action_evidence_id"]
+
+
+def _instruction_target(binding, source, instruction, record_id, kind, previous, ref, receipt_ref):
     return MovementInstructionTargetV1(
         binding,
         source["source_id"],
         source["source_sha256"],
-        instruction_ref(_source_instruction(source)),
+        receipt_ref if receipt_ref is not None else instruction_ref(_source_instruction(source)),
         instruction_ref(instruction),
         record_id,
         kind,
@@ -184,21 +269,28 @@ def _instruction_link(service, conn, instruction, target, previous, *, current=F
 
 def _actual_expected(service, conn, expected, *, proposal_version, proposal_seq, _rows=None):
     expected = decode_expected(asdict(expected))
-    source = service._source(conn, expected.source_id, allow_archived=True, _rows=_rows)
+    source, receipt_ref, original_action = _movement_source(
+        service,
+        conn,
+        expected.source_id,
+        expected.record_id if expected.command_kind != "movement_create" else None,
+        allow_archived=True,
+        _rows=_rows,
+    )
     if (
         expected.source_sha256 != source["source_sha256"]
         or expected.binding.instance_id != service.binding.instance_id
     ):
         raise LifecycleError("Movement source identity changed")
     if expected.reply_evidence_id is None:
+        if receipt_ref is not None:
+            raise LifecycleError("Receipt change requires a fresh text reply")
         instruction = _source_instruction(source)
     else:
+        if expected.reply_evidence_id in {source["evidence_id"], original_action}:
+            raise LifecycleError("Exact fresh movement reply required")
         actual = service.port.source(conn, expected.reply_evidence_id)
-        if (
-            type(actual) is not VerifiedSource
-            or actual.evidence_id != expected.reply_evidence_id
-            or actual.evidence_id == source["evidence_id"]
-        ):
+        if type(actual) is not VerifiedSource or actual.evidence_id != expected.reply_evidence_id:
             raise LifecycleError("Exact fresh movement reply required")
         instruction = asdict(actual)
     instruction_ref(instruction, expected.binding)
@@ -273,12 +365,28 @@ def _actual_expected(service, conn, expected, *, proposal_version, proposal_seq,
         expected.command_kind,
         previous,
         BundleFactRefV1(**expected.target_bundle_ref) if expected.target_bundle_ref else None,
+        receipt_ref,
     )
     if _instruction_link(service, conn, instruction, target, previous) != expected.instruction_link:
         raise LifecycleError(
             "Authenticated movement instruction link differs from retained evidence"
         )
     return expected
+
+
+def _current_movement_source_key(service, conn, expected, *, allow_archived):
+    if expected.binding != service.binding:
+        raise LifecycleError("stale_proposal_binding")
+    source, receipt_ref, _ = _movement_source(
+        service,
+        conn,
+        expected.source_id,
+        expected.record_id if expected.command_kind != "movement_create" else None,
+        allow_archived=allow_archived,
+    )
+    if receipt_ref != _receipt_change_source_ref(expected):
+        raise LifecycleError("Original receipt reference differs from retained movement")
+    return source["source_key"]
 
 
 def verify_proposal(service, conn, proposal, *, _rows=None):
@@ -623,7 +731,13 @@ class DailyMovementServiceV1:
     ):
         if kind not in COMMANDS:
             raise LifecycleError("Unknown movement command")
-        source = service._source(conn, source_id, allow_archived=kind != "movement_create")
+        source, receipt_ref, original_action = _movement_source(
+            service,
+            conn,
+            source_id,
+            record_id if kind != "movement_create" else None,
+            allow_archived=kind != "movement_create",
+        )
         previous = conn.execute(
             "SELECT * FROM l2_proposals WHERE source_id=? ORDER BY version DESC LIMIT 1",
             (source_id,),
@@ -659,12 +773,10 @@ class DailyMovementServiceV1:
         if reply is None:
             instruction = _source_instruction(source)
         else:
+            if reply in {source["evidence_id"], original_action}:
+                raise LifecycleError("Exact fresh reply required")
             actual = service.port.source(conn, reply)
-            if (
-                type(actual) is not VerifiedSource
-                or actual.evidence_id != reply
-                or reply == source["evidence_id"]
-            ):
+            if type(actual) is not VerifiedSource or actual.evidence_id != reply:
                 raise LifecycleError("Exact fresh reply required")
             instruction = asdict(actual)
             for prior in conn.execute(
@@ -674,7 +786,7 @@ class DailyMovementServiceV1:
                     raise LifecycleError("reply_evidence_already_used")
         instruction_ref(instruction, service.binding)
         target = _instruction_target(
-            service.binding, source, instruction, record_id, kind, previous, ref
+            service.binding, source, instruction, record_id, kind, previous, ref, receipt_ref
         )
         link = _instruction_link(service, conn, instruction, target, previous, current=True)
         return decode_expected(
@@ -940,7 +1052,7 @@ class DailyMovementServiceV1:
                 if receipt:
                     receipt_posting.require_current_receipt(service, conn, expected)
                 else:
-                    _require_current_authority(service, conn, expected)
+                    _current_movement_source_key(service, conn, expected, allow_archived=True)
                 _require_current(conn, expected, proposal=proposal)
                 review_id = _id("daily-review")
                 now = service._now()
@@ -999,7 +1111,7 @@ class DailyMovementServiceV1:
             expected, retained_delivery = verify_review(service, conn, row)
             receipt = type(expected) is receipt_posting._ReceiptExpectedMovementV1
             if retained_delivery is None and not receipt:
-                _require_current_authority(service, conn, expected)
+                _current_movement_source_key(service, conn, expected, allow_archived=True)
             fingerprint = _fingerprint(conn)
             actual = (
                 receipt_posting.read_delivery(service, conn, expected, row, delivery_evidence_id)
@@ -1088,6 +1200,7 @@ class DailyMovementServiceV1:
                     )
                 )
                 service._actor(action)
+                receipt_source_ref = _receipt_change_source_ref(expected)
                 if (
                     action.evidence_id != action_evidence_id
                     or (
@@ -1097,6 +1210,10 @@ class DailyMovementServiceV1:
                             expected.instruction["evidence_id"],
                             values["instruction_ref"]["evidence_id"],
                         }
+                    )
+                    or (
+                        receipt_source_ref is not None
+                        and action_evidence_id == receipt_source_ref["evidence_id"]
                     )
                     or reuses_target_selection_evidence(service, conn, expected, action_evidence_id)
                     or action.review_id != review_id
@@ -1120,10 +1237,9 @@ class DailyMovementServiceV1:
                     receipt_posting.require_current_receipt(service, conn, expected)
                     source_key = expected.expense.history.source.source_key
                 else:
-                    source = service._source(
-                        conn, expected.source_id, allow_archived=predecessor is not None
+                    source_key = _current_movement_source_key(
+                        service, conn, expected, allow_archived=predecessor is not None
                     )
-                    source_key = source["source_key"]
                 # Source revalidation is an external callback too: recheck all
                 # optimistic state after it and before the only three appends.
                 if _fingerprint(conn) != fingerprint:

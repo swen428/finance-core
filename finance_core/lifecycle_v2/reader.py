@@ -721,7 +721,7 @@ def _verify_record(service, conn, record_id, *, _rows=None):
 
     from . import receipt_posting_v1 as receipt_posting
     from .contracts import ExpectedAction
-    from .daily_v1.movement_contracts import CORRECTION_OPENING_BASIS
+    from .daily_v1.movement_contracts import CORRECTION_OPENING_BASIS, _receipt_change_source_ref
     from .daily_v1.movements import reuses_target_selection_evidence
     from .daily_v1.refund_inventory_v1 import require_refund_compatible_expense_change
 
@@ -804,15 +804,19 @@ def _verify_record(service, conn, record_id, *, _rows=None):
             verify_movement_fact(fact_service, conn, fact, _rows=_rows)
         expected, delivery = verify_review(fact_service, conn, review, _rows=_rows)
         receipt = type(expected) is receipt_posting._ReceiptExpectedMovementV1
-        source_key = (
-            expected.expense.history.source.source_key
-            if receipt
-            else fact_service._source(conn, expected.source_id, allow_archived=True, _rows=_rows)[
-                "source_key"
-            ]
-        )
+        receipt_change_ref = _receipt_change_source_ref(expected)
+        if receipt:
+            source_key = expected.expense.history.source.source_key
+        elif receipt_change_ref is not None:
+            # verify_review already authenticated this typed origin and predecessor.
+            source_key = receipt_change_ref["source_key"]
+        else:
+            source_key = fact_service._source(
+                conn, expected.source_id, allow_archived=True, _rows=_rows
+            )["source_key"]
         if fact["source_id"] != expected.source_id or (
-            version == 1 and fact["economic_event_id"] != source_key
+            (version == 1 or receipt_change_ref is not None)
+            and fact["economic_event_id"] != source_key
         ):
             raise LifecycleError("Economic event differs from authenticated source identity")
         decision = (
@@ -874,6 +878,12 @@ def _verify_record(service, conn, record_id, *, _rows=None):
             in {values["instruction_ref"]["evidence_id"], expected.instruction["evidence_id"]}
         ):
             raise LifecycleError("Correction opening evidence cannot be its confirmation")
+        if receipt_change_ref is not None and action.evidence_id in {
+            receipt_change_ref["evidence_id"],
+            expected.instruction["evidence_id"],
+            values["instruction_ref"]["evidence_id"],
+        }:
+            raise LifecycleError("Receipt and change instruction cannot be their own confirmation")
         if values.get("format") == "finance-daily-movement-v1" and reuses_target_selection_evidence(
             fact_service, conn, expected, action.evidence_id, _rows=_rows
         ):
