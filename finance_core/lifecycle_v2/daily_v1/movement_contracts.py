@@ -790,6 +790,22 @@ def compile_proposal(command, expected, *, payment_opening=False):
         )
     if f.get("kind") == "expense":
         missing += [k for k in ("original_amount", "original_currency") if f.get(k) is None]
+    account = None
+    if payment is not None or not missing:
+        account = next(
+            (
+                a["values"]
+                for a in expected.accounts
+                if a["values"]["account"]["account_id"] == f["account_id"]
+            ),
+            None,
+        )
+    if payment is not None and (
+        account is None
+        or asdict(account_ref(account)) != payment["account_ref"]
+        or account["account"]["currency"] != payment["currency"]
+    ):
+        raise LifecycleError("Expense payment requires the current offered account and currency")
     if missing:
         return {
             "format": INCOMPLETE_FORMAT,
@@ -797,14 +813,6 @@ def compile_proposal(command, expected, *, payment_opening=False):
             "command": command,
             "instruction_ref": instruction_ref(expected.instruction),
         }
-    account = next(
-        (
-            a["values"]
-            for a in expected.accounts
-            if a["values"]["account"]["account_id"] == f["account_id"]
-        ),
-        None,
-    )
     if account is None:
         raise LifecycleError("Exact current account selection required")
     currency = account["account"]["currency"]
@@ -813,10 +821,6 @@ def compile_proposal(command, expected, *, payment_opening=False):
         or currency != f["original_currency"]
     ):
         raise LifecycleError("Account reply requires the current selected same-currency account")
-    if payment is not None and (
-        asdict(account_ref(account)) != payment["account_ref"] or currency != payment["currency"]
-    ):
-        raise LifecycleError("Expense payment requires the current offered account and currency")
     original_currency = f.get("original_currency") if f["kind"] == "expense" else currency
     if normalize_currency(original_currency) != original_currency:
         raise LifecycleError("Exact uppercase currency required")

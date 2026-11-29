@@ -1413,12 +1413,13 @@ def test_expense_payment_reasks_after_rename_and_reopens_two_account_proof(live,
     assert api.expense_payment_reask_v1(source.source_id, 2) is None
     port.add_source(
         "switch-before-reask",
-        "Change this to Train ticket, JPY 1100, and deduct SGD 9.50 from the second account",
+        "Train ticket, JPY 1100. Pay SGD 9.50 from account 2. Date pending.",
     )
     port.register_movement_instruction(ledger.binding, source.source_id, "switch-before-reask")
     edited_fields = {
         **expense["fields"],
         "description": "Train ticket",
+        "business_date": None,
         "original_amount": "1100",
         "account_id": other,
         "account_amount": "9.50",
@@ -1465,8 +1466,58 @@ def test_expense_payment_reasks_after_rename_and_reopens_two_account_proof(live,
         api.propose_movement_create(
             source.source_id, "wrong-version", 3, "wrong-version", reply_evidence_id="wrong-version"
         )
-    reply_question = port.register_movement_question(
+    obsolete_question = port.register_movement_question(
         ledger.binding, source.source_id, "expense-payment", "expense_payment", options, version=2
+    )
+    change(
+        port,
+        daily,
+        reader.get_account(account),
+        "account_rename",
+        {"name": "Renamed after question delivery"},
+        "rename-offered",
+    )
+    stale_payment = {
+        **expense,
+        "fields": {**context["draft_fields"], "account_id": account, "account_amount": "8.75"},
+    }
+    port.add_source("stale-offer", "2 SGD 8.75")
+    port.register_movement_reply(
+        obsolete_question, "stale-offer", payment={"selected_choice": 2, "account_amount": "8.75"}
+    )
+    port.commands["stale-offer"] = stale_payment
+    before_reply = api.pending_for_source(source.source_id)
+    with pytest.raises(LifecycleError, match="current offered account and currency"):
+        api.propose_movement_create(
+            source.source_id, "stale-offer", 3, "stale-offer", reply_evidence_id="stale-offer"
+        )
+    assert api.pending_for_source(source.source_id) == before_reply
+    with api._read() as (_, conn):
+        assert (
+            conn.execute(
+                "SELECT 1 FROM l2_proposals WHERE observation_id=?", ("stale-offer",)
+            ).fetchone()
+            is None
+        )
+        assert (
+            conn.execute(
+                "SELECT 1 FROM l2_events WHERE operation_id=?", ("stale-offer",)
+            ).fetchone()
+            is None
+        )
+
+    refreshed = api.expense_payment_reask_v1(source.source_id, 3)
+    assert refreshed["proposal"] == context["proposal"]
+    assert refreshed["draft_fields"] == context["draft_fields"]
+    options = {
+        "draft_fields": refreshed["draft_fields"],
+        "offered_accounts": [
+            {"account_ref": asdict(reader.get_account(key).account_ref), "currency": "SGD"}
+            for key in (other, account)
+        ],
+    }
+    reply_question = port.register_movement_question(
+        ledger.binding, source.source_id, "expense-payment", "expense_payment", options, version=3
     )
     port.add_source("new-paid", "2 SGD 8.75")
     port.register_movement_reply(
@@ -1481,7 +1532,23 @@ def test_expense_payment_reasks_after_rename_and_reopens_two_account_proof(live,
         source.source_id, "new-paid", 3, "new-paid", reply_evidence_id="new-paid"
     )
     assert api.expense_payment_reask_v1(source.source_id, 4) is None
+    assert api.pending_for_source(source.source_id)["values"]["missing_fields"] == ["business_date"]
+    assert (
+        api.propose_movement_create(
+            source.source_id, "new-paid", 3, "new-paid", reply_evidence_id="new-paid"
+        )
+        == reselected
+    )
     port.remember_movement_proposal(reselected)
+
+    port.add_source("final-date", "The train ticket was bought on November 17")
+    port.register_movement_instruction(ledger.binding, source.source_id, "final-date")
+    paid = {**paid, "fields": {**paid["fields"], "business_date": "2026-11-17"}}
+    port.commands["final-date"] = paid
+    dated = api.propose_movement_create(
+        source.source_id, "final-date", 4, "final-date", reply_evidence_id="final-date"
+    )
+    port.remember_movement_proposal(dated)
     opening_question = port.register_opening_question(
         ledger.binding,
         source.source_id,
@@ -1490,9 +1557,9 @@ def test_expense_payment_reasks_after_rename_and_reopens_two_account_proof(live,
     )
     answer_payment_opening(port, opening_question, paid, "open-other")
     complete = api.propose_movement_create(
-        source.source_id, "open-other", 4, "open-other", reply_evidence_id="open-other"
+        source.source_id, "open-other", 5, "open-other", reply_evidence_id="open-other"
     )
-    card = api.prepare_review(complete.proposal_id, 5)
+    card = api.prepare_review(complete.proposal_id, 6)
     api.record_delivery(card.review_id, "card-delivery")
     with pytest.raises(LifecycleError, match="action"):
         api.confirm(card.review_id, "pay", "old-payment-is-not-confirmation")

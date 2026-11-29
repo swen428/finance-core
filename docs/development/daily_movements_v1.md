@@ -153,8 +153,10 @@ whitespace. For example, `1 SGD 9.20` selects the first account and supplies
 the actual debit in that account's currency. Core validates the money with
 the selected currency's minor-unit rules, checks the chosen account definition
 against the current inventory, and checks both filled fields against the
-retained draft and reply. The original expense amount and currency, business
-date, description, category and funds time stay attached to that draft.
+retained draft and reply before saving the proposal. A valid payment can be
+retained while other fields remain pending. The original expense amount and
+currency, business date, description, category and funds time stay attached
+to that draft.
 
 An unknown funds time continues through the standard opening-balance
 judgment. An `opening_coverage` reply after an accepted payment can supply
