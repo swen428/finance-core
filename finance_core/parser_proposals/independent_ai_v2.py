@@ -33,6 +33,8 @@ from finance_core.parser_proposals.independent_ai_validation import (
     canonical_text,
 )
 
+MIN_TRANSACTION_YEAR = 1900
+
 _WEEKDAYS = {
     1: ("monday", "周一", "星期一"),
     2: ("tuesday", "周二", "星期二"),
@@ -579,7 +581,7 @@ def compute_date(expression: object, context: dict[str, Any]) -> str:
                 else -((anchor.isoweekday() - weekday) % 7)
             )
             resolved = anchor + timedelta(days=delta or (7 if direction == "next" else -7))
-    if not 1900 <= resolved.year <= 9999:
+    if resolved.year < MIN_TRANSACTION_YEAR:
         raise ValueError("date_range")
     return resolved.isoformat()
 
