@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal
 
-from finance_core.money import normalize_currency
+from finance_core.money import MoneyValidationError, normalize_currency
 
 from ..contracts import CommitReceipt, LifecycleError, RuntimeBinding, canonical, digest
 from .contracts import (
@@ -36,6 +37,10 @@ COMMAND_FORMAT = "finance-daily-movement-command-v1"
 INCOMPLETE_FORMAT = "finance-daily-movement-incomplete-v1"
 CORRECTION_OPENING_LINK = "finance-daily-movement-instruction-link-v2"
 TARGET_SELECTION_LINK = "finance-daily-movement-instruction-link-v3"
+EXPENSE_PAYMENT_LINK = "finance-daily-expense-payment-link-v1"
+EXPENSE_PAYMENT_MISSING = ("account_amount", "account_id")
+_AMOUNT_TOKEN = r"[0-9]+(?:\.[0-9]+)?"
+_PAYMENT_REPLY = re.compile(rf"([1-9][0-9]?) ([A-Z]{{3}}) ({_AMOUNT_TOKEN})")
 CORRECTION_OPENING_BASIS = "authenticated_correction_opening_reply"
 COMMANDS = frozenset({"movement_create", "movement_correct", "movement_void"})
 FIELDS = frozenset(
@@ -108,12 +113,12 @@ def question_target(target):
     return {key: value for key, value in target.items() if key != "instruction_ref"}
 
 
-def coverage_subject(values, account):
+def coverage_subject(values, account, *, payment_opening=False):
     opening = account["opening"]
     return {
         "account_ref": asdict(account_ref(account)),
         "opening_ref": asdict(opening_ref(account))
-        if opening and opening["status"] == "ACTIVE"
+        if opening and (opening["status"] == "ACTIVE" or payment_opening)
         else None,
         **{
             key: values[key]
@@ -155,6 +160,110 @@ def _validate_account_question(subject, target):
     )
     if len({ref.account_id for ref in offered}) != len(offered) or selected not in offered:
         raise LifecycleError("Selected account must be one of the accounts offered")
+
+
+def _validate_expense_payment(question, target, association):
+    if (
+        target["command_kind"] != "movement_create"
+        or target["current_proposal"] is None
+        or target["target_fact_ref"] is not None
+        or question["purpose"] != "expense_payment"
+    ):
+        raise LifecycleError("Expense payment requires an unfinished expense creation")
+    original = target["source_instruction_ref"]
+    reply = target["instruction_ref"]
+    original_id = original["evidence_id"]
+    delivery_id = question["delivery_ref"]["evidence_id"]
+    if (
+        original_id == delivery_id
+        or reply["evidence_id"] in {original_id, delivery_id}
+        or association["evidence_id"] in {original_id, delivery_id}
+        or reply["source_key"] == original["source_key"]
+        or reply["principal_id"] != original["principal_id"]
+        or reply["client_id"] != original["client_id"]
+        or reply["source_timestamp"] < original["source_timestamp"]
+    ):
+        raise LifecycleError("Expense payment requires a separate reply to the delivered question")
+    subject = question["subject"]
+    exact(
+        subject,
+        {"draft_fields", "offered_accounts", "selected_choice", "account_amount"},
+        "expense payment question",
+    )
+    fields = subject["draft_fields"]
+    if (
+        type(fields) is not dict
+        or not fields.keys() <= FIELDS
+        or fields.get("kind") != "expense"
+        or any(fields.get(key) is not None for key in EXPENSE_PAYMENT_MISSING)
+        or fields.get("coverage") not in (None, {"answer": "unknown", "span": None})
+    ):
+        raise LifecycleError("Expense payment requires a draft missing account and actual debit")
+    offered, choice, amount = (
+        subject["offered_accounts"],
+        subject["selected_choice"],
+        subject["account_amount"],
+    )
+    if (
+        type(offered) is not list
+        or not 1 <= len(offered) <= 12
+        or type(choice) is not int
+        or not 1 <= choice <= len(offered)
+        or type(amount) is not str
+        or len(amount) > 128
+        or not re.fullmatch(_AMOUNT_TOKEN, amount)
+    ):
+        raise LifecycleError("Expense payment requires an exact account choice and debit amount")
+    ids = set()
+    try:
+        for item in offered:
+            exact(item, {"account_ref", "currency"}, "offered payment account")
+            reference = AccountDefinitionRefV1(
+                **exact(
+                    item["account_ref"],
+                    AccountDefinitionRefV1.__dataclass_fields__,
+                    "offered payment account reference",
+                )
+            )
+            if (
+                reference.account_id in ids
+                or normalize_currency(item["currency"]) != item["currency"]
+            ):
+                raise LifecycleError(
+                    "Offered payment accounts must be distinct and use exact currency"
+                )
+            ids.add(reference.account_id)
+        _positive_money(amount, offered[choice - 1]["currency"])
+    except MoneyValidationError as exc:
+        raise LifecycleError("Invalid expense payment currency or debit amount") from exc
+
+
+def expense_payment_terms(subject):
+    selected = subject["offered_accounts"][subject["selected_choice"] - 1]
+    return selected, {
+        **subject["draft_fields"],
+        "account_id": selected["account_ref"]["account_id"],
+        "account_amount": subject["account_amount"],
+    }
+
+
+def _expense_payment_fields(command, expected, subject):
+    choice = subject["selected_choice"]
+    selected, fields = expense_payment_terms(subject)
+    amount = fields["account_amount"]
+    reply = _PAYMENT_REPLY.fullmatch(expected.instruction["raw_input"].strip())
+    if reply is None or reply.group(1, 2) != (str(choice), selected["currency"]):
+        raise LifecycleError("Expense payment differs from the authenticated reply")
+    try:
+        if _positive_money(reply[3], selected["currency"]) != _positive_money(
+            amount, selected["currency"]
+        ):
+            raise LifecycleError("Expense payment differs from the authenticated debit amount")
+    except MoneyValidationError as exc:
+        raise LifecycleError("Invalid authenticated expense debit amount") from exc
+    if canonical(command["fields"]) != canonical(fields) or command["reason_span"] is not None:
+        raise LifecycleError("Expense payment can only fill the chosen account and actual debit")
+    return selected
 
 
 def _validate_target_selection(selection, target, association):
@@ -204,19 +313,20 @@ def decode_instruction_link(value, target=None):
     keys = {"format", "mode", "target", "association_ref", "question"}
     supplement = type(material) is dict and material.get("format") == CORRECTION_OPENING_LINK
     selecting = type(material) is dict and material.get("format") == TARGET_SELECTION_LINK
+    payment = type(material) is dict and material.get("format") == EXPENSE_PAYMENT_LINK
     if supplement:
         keys.add("correction")
     if selecting:
         keys.add("selection")
     exact(material, keys, "instruction link")
-    modes = (
-        {"target_selection"}
-        if selecting
-        else {"initial_instruction", "direct_targeted_instruction", "question_reply"}
-    )
+    modes = {"initial_instruction", "direct_targeted_instruction", "question_reply"}
+    if selecting:
+        modes = {"target_selection"}
+    elif payment:
+        modes = {"question_reply"}
     if (
         (
-            not (supplement or selecting)
+            not (supplement or selecting or payment)
             and material["format"] != "finance-daily-movement-instruction-link-v1"
         )
         or type(material["mode"]) is not str
@@ -300,6 +410,9 @@ def decode_instruction_link(value, target=None):
         if question["target"] != question_target(actual_target):
             raise LifecycleError("movement_question_target_mismatch")
         subject = question["subject"]
+        if payment:
+            _validate_expense_payment(question, actual_target, material["association_ref"])
+            return material
         if question["purpose"] == "account_selection":
             if supplement:
                 raise LifecycleError("Correction supplement requires an opening coverage question")
@@ -479,7 +592,16 @@ def _later(funds, boundary):
     return False
 
 
-def _coverage(command, expected, values, account, question, *, require_whole_choice=False):
+def _coverage(
+    command,
+    expected,
+    values,
+    account,
+    question,
+    *,
+    require_whole_choice=False,
+    payment_opening=False,
+):
     opening = account["opening"]
     active = opening is not None and opening["status"] == "ACTIVE"
     supplied = command["fields"].get("coverage")
@@ -492,7 +614,10 @@ def _coverage(command, expected, values, account, question, *, require_whole_cho
         }:
             raise LifecycleError("Unsupported opening coverage answer")
     answer = supplied["answer"] if supplied else "unknown"
-    account_question = question is not None and question["purpose"] == "account_selection"
+    account_question = question is not None and question["purpose"] in {
+        "account_selection",
+        "expense_payment",
+    }
     accepted = {
         "included": {"included", "already included", "已包含", "已经包含"},
         "excluded": {"excluded", "not included", "尚未包含", "未包含"},
@@ -505,13 +630,20 @@ def _coverage(command, expected, values, account, question, *, require_whole_cho
     if (
         question is not None
         and not account_question
-        and question["subject"] != coverage_subject(values, account)
+        and question["subject"]
+        != coverage_subject(values, account, payment_opening=payment_opening)
     ):
         return None
+    if payment_opening and whole_choice != answer:
+        raise LifecycleError("Linked opening reply requires a complete coverage choice")
+    if payment_opening and not active and answer != "excluded":
+        raise LifecycleError(
+            "Expense payment opening reply must be excluded with no active opening"
+        )
     reason = None
     if supplied and answer != "unknown":
         if require_whole_choice and whole_choice != answer:
-            raise LifecycleError("Correction opening reply requires a complete coverage choice")
+            raise LifecycleError("Linked opening reply requires a complete coverage choice")
         reason = _reason(supplied["span"], expected, True)
         quote = reason["quote"].casefold()
         if quote not in accepted[answer] or (whole_choice is not None and whole_choice != answer):
@@ -524,8 +656,6 @@ def _coverage(command, expected, values, account, question, *, require_whole_cho
             raise LifecycleError("Coverage selection must retain complete choice words")
         # A fixed, bounded negator/choice rule rejects omitted negation. It
         # does not infer answers from arbitrary natural-language sentences.
-        import re
-
         for phrase in choices:
             pattern = r"(?<!\w)not\s+" + re.escape(phrase) + r"(?!\w)"
             for match in re.finditer(pattern, raw, flags=re.IGNORECASE):
@@ -565,7 +695,7 @@ def without_coverage(fields):
     return {key: value for key, value in fields.items() if key != "coverage"}
 
 
-def compile_proposal(command, expected):
+def compile_proposal(command, expected, *, payment_opening=False):
     if command["command_kind"] != expected.command_kind:
         raise LifecycleError("Movement command differs from request")
     before = expected.before_values
@@ -645,6 +775,11 @@ def compile_proposal(command, expected):
         }
         if canonical(f) != canonical(selected_fields) or command["reason_span"] is not None:
             raise LifecycleError("Account reply can only set the account selected by the person")
+    payment = (
+        _expense_payment_fields(command, expected, question["subject"])
+        if link["format"] == EXPENSE_PAYMENT_LINK
+        else None
+    )
     required = FIELDS - {"coverage", "original_amount", "original_currency"}
     missing = [k for k in sorted(required) if f.get(k) is None]
     if f.get("kind") is not None and (
@@ -655,6 +790,22 @@ def compile_proposal(command, expected):
         )
     if f.get("kind") == "expense":
         missing += [k for k in ("original_amount", "original_currency") if f.get(k) is None]
+    account = None
+    if payment is not None or not missing:
+        account = next(
+            (
+                a["values"]
+                for a in expected.accounts
+                if a["values"]["account"]["account_id"] == f["account_id"]
+            ),
+            None,
+        )
+    if payment is not None and (
+        account is None
+        or asdict(account_ref(account)) != payment["account_ref"]
+        or account["account"]["currency"] != payment["currency"]
+    ):
+        raise LifecycleError("Expense payment requires the current offered account and currency")
     if missing:
         return {
             "format": INCOMPLETE_FORMAT,
@@ -662,14 +813,6 @@ def compile_proposal(command, expected):
             "command": command,
             "instruction_ref": instruction_ref(expected.instruction),
         }
-    account = next(
-        (
-            a["values"]
-            for a in expected.accounts
-            if a["values"]["account"]["account_id"] == f["account_id"]
-        ),
-        None,
-    )
     if account is None:
         raise LifecycleError("Exact current account selection required")
     currency = account["account"]["currency"]
@@ -720,7 +863,13 @@ def compile_proposal(command, expected):
         "reason_ref": reason,
     }
     coverage = _coverage(
-        command, expected, values, account, question, require_whole_choice=correction is not None
+        command,
+        expected,
+        values,
+        account,
+        question,
+        require_whole_choice=correction is not None,
+        payment_opening=payment_opening,
     )
     if correction is not None:
         if coverage is None or coverage["basis"] != "authenticated_reply":
