@@ -8,6 +8,7 @@ from datetime import date
 
 from finance_core.money import Money, canonical_money_str
 from finance_core.parser_proposals.independent_ai_v2 import (
+    MIN_TRANSACTION_YEAR,
     _coverage,
     _evidence,
     _pairs,
@@ -76,7 +77,8 @@ def _statement(raw: str):
     try:
         amount = Money.from_string(value if value.isascii() else _han_amount(value), currency)
         if match["day"] and match["day"][0].isascii():
-            date.fromisoformat(match["day"])
+            if date.fromisoformat(match["day"]).year < MIN_TRANSACTION_YEAR:
+                return None
     except ValueError:
         return None
     return (match, amount) if amount.amount > 0 else None
@@ -99,13 +101,15 @@ def validated_daily_expense_v1(raw_response: str, projection: dict) -> dict | No
         return None
     raw = projection["source_text"]
     statement = _statement(raw)
-    if statement is None or type(raw_response) is not str or len(raw_response.encode()) > 16384:
+    if statement is None or type(raw_response) is not str or len(raw_response) > 16384:
         return None
     source, amount = statement
     context = projection["interpretation_context"]
     if context["timezone"] != "Asia/Singapore":
         return None
     try:
+        if len(raw_response.encode("utf-8")) > 16384:
+            return None
         result = json.loads(raw_response, object_pairs_hook=_pairs)
         if (
             set(result) != {"schema", "outcome", "intent", "operations", "coverage", "unresolved"}
@@ -117,7 +121,7 @@ def validated_daily_expense_v1(raw_response: str, projection: dict) -> dict | No
         ):
             return None
         texts = evidence_texts(projection)
-        ids: set[str] = set()
+        source_spans: dict[str, tuple[int, int] | None] = {}
         values = {}
         for op in result["operations"]:
             field = op["field"]
@@ -128,10 +132,9 @@ def validated_daily_expense_v1(raw_response: str, projection: dict) -> dict | No
                 or field not in _FIELDS
                 or field in values
                 or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", op["operation_id"]) is None
-                or op["operation_id"] in ids
+                or op["operation_id"] in source_spans
             ):
                 return None
-            ids.add(op["operation_id"])
             ref = "source"
             if field == "transaction_date":
                 day = source["day"]
@@ -184,13 +187,24 @@ def validated_daily_expense_v1(raw_response: str, projection: dict) -> dict | No
             ):
                 return None
             values[field] = value
-        _coverage(result["coverage"], raw, ids, set())
-        covered = {i for segment in result["coverage"] for i in segment["operation_ids"]}
-        if covered != ids or any(
-            s["label"] not in {"resolved_instruction", "non_instruction"}
-            for s in result["coverage"]
-        ):
+            source_spans[op["operation_id"]] = (a, b) if ref == "source" else None
+        coverage = result["coverage"]
+        _coverage(coverage, raw, set(source_spans), set())
+        if any(s["label"] not in {"resolved_instruction", "non_instruction"} for s in coverage):
             return None
+        for operation, span in source_spans.items():
+            indices = {
+                i
+                for segment in coverage
+                if operation in segment["operation_ids"]
+                for i in range(segment["start"], segment["end"])
+            }
+            if span is None:
+                # An inferred local date relates to the statement, without a date in the text.
+                if not any(raw[i].isalnum() for i in indices):
+                    return None
+            elif not all(i in indices for i in range(*span)):
+                return None
         return {**values, "category": _CATEGORY[source["description"]]}
-    except (KeyError, IndexError, TypeError, ValueError, ArithmeticError, OverflowError):
+    except (KeyError, IndexError, TypeError, ValueError, ArithmeticError, RecursionError):
         return None

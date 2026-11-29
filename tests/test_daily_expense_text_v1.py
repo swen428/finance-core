@@ -108,6 +108,34 @@ def test_ambiguous_private_or_nonexpense_never_qualifies(raw):
     assert not supports_daily_expense_text_v1(raw)
 
 
+def test_explicit_date_must_be_eligible_before_provider_dispatch():
+    assert not supports_daily_expense_text_v1("1899-12-31午餐花了12.50新币")
+    assert supports_daily_expense_text_v1("1900-01-01午餐花了12.50新币")
+
+
+def test_coverage_cannot_attach_the_four_operations_only_to_punctuation():
+    text = "今天午餐花了12.50新币！"
+    projection, response = observation(text, "今天", "12.50")
+    whole = response["coverage"][0]
+    response["coverage"] = [
+        {**whole, "end": len(text) - 1, "label": "non_instruction", "operation_ids": []},
+        {**whole, "start": len(text) - 1},
+    ]
+    assert validated_daily_expense_v1(json.dumps(response), projection) is None
+
+
+def test_unencodable_or_unreadable_model_response_has_no_proposal(monkeypatch):
+    text = "今天午餐花了12.50新币"
+    projection, _ = observation(text, "今天", "12.50")
+    assert validated_daily_expense_v1(chr(0xD800), projection) is None
+
+    def decoder_limit(*args, **kwargs):
+        raise RecursionError
+
+    monkeypatch.setattr(json, "loads", decoder_limit)
+    assert validated_daily_expense_v1("{}", projection) is None
+
+
 @pytest.mark.parametrize(
     "change", ["currency", "amount", "day", "citation", "coverage", "authority", "merchant"]
 )
