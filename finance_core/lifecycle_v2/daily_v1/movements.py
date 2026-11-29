@@ -54,6 +54,7 @@ from .movement_contracts import (
     EXPENSE_PAYMENT_MISSING,
     INCOMPLETE_FORMAT,
     OBSERVATION_FORMAT,
+    RECEIPT_SOURCE_REF,
     REVIEW_FORMAT,
     TARGET_SELECTION_LINK,
     DailyMovementReceiptV1,
@@ -195,7 +196,9 @@ def _instruction_target(binding, source, instruction, record_id, kind, previous,
     )
 
 
-def _instruction_link(service, conn, instruction, target, previous, *, current=False):
+def _instruction_link(
+    service, conn, instruction, target, previous, *, current=False, before_seq=None
+):
     fingerprint = _fingerprint(conn)
     actual = service.port.movement_instruction_link(conn, instruction["evidence_id"], target)
     if type(actual) is not VerifiedMovementInstructionLinkV1:
@@ -205,6 +208,12 @@ def _instruction_link(service, conn, instruction, target, previous, *, current=F
     if "selection" in link:
         selection = link["selection"]
         reply = selection["reply_ref"]
+        if target.source_instruction_ref["format"] == RECEIPT_SOURCE_REF and (
+            _reuses_receipt_review_evidence(
+                conn, target.record_id, reply["evidence_id"], before_seq=before_seq
+            )
+        ):
+            raise LifecycleError("Receipt change requires a fresh receipt target selection reply")
         selected = service.port.source(conn, reply["evidence_id"])
         if (
             type(selected) is not VerifiedSource
@@ -400,7 +409,10 @@ def _actual_expected(service, conn, expected, *, proposal_version, proposal_seq,
         BundleFactRefV1(**expected.target_bundle_ref) if expected.target_bundle_ref else None,
         receipt_ref,
     )
-    if _instruction_link(service, conn, instruction, target, previous) != expected.instruction_link:
+    if (
+        _instruction_link(service, conn, instruction, target, previous, before_seq=proposal_seq)
+        != expected.instruction_link
+    ):
         raise LifecycleError(
             "Authenticated movement instruction link differs from retained evidence"
         )

@@ -14,6 +14,7 @@ from finance_core.lifecycle_v2.contracts import LifecycleError, canonical, diges
 from finance_core.lifecycle_v2.daily_v1 import DailyLedgerReaderV1, DailyMovementServiceV1
 from finance_core.lifecycle_v2.daily_v1.accounts import _EvidenceReadPort
 from finance_core.lifecycle_v2.daily_v1.contracts import instruction_ref, strict_json
+from finance_core.lifecycle_v2.daily_v1.movement_contracts import TARGET_SELECTION_LINK
 from finance_core.lifecycle_v2.reader import audit_evidence_connection
 from finance_core.lifecycle_v2.receipt_posting_v1 import (
     VerifiedReceiptCardDeliveryV1,
@@ -36,6 +37,7 @@ from finance_core.lifecycle_v2.recovery import verify_snapshot_evidence
 from finance_core.lifecycle_v2.service import LedgerService
 from tests.daily_account_support_v1 import NOW, unknown_time
 from tests.test_daily_movements_lifecycle_v1 import fields as movement_fields
+from tests.test_daily_movements_lifecycle_v1 import movement as post_text_movement
 from tests.test_daily_transfer_facts_v1 import transfer as transfer
 from tests.test_lifecycle_v2 import live as live
 from tests.test_receipt_review_preparation_v1 import setup_payment
@@ -561,6 +563,59 @@ def _propose_receipt_change(service, port, target, identity, kind):
     )
     port.remember_movement_proposal(proposal)
     return proposal
+
+
+def test_receipt_target_selection_requires_fresh_reply_evidence(posted_receipt):
+    ledger, port, service, original, original_action = posted_receipt
+    reader = DailyLedgerReaderV1(ledger)
+    record_id = original.receipt.record_id
+    target = reader.detail(record_id)
+    account = target.values["account_id"]
+    _, _, other = post_text_movement(
+        ledger, port, service, account, "another-expense", movement_fields(account, currency="SGD")
+    )
+    alternate = reader.detail(other.receipt.record_id)
+    _register_receipt_change(ledger, port, target, "older-correction", "movement_correct")
+    older = _propose_receipt_change(service, port, target, "older-correction", "movement_correct")
+    older_card = service.prepare_review(older.proposal_id, older.version)
+    service.record_delivery(older_card.review_id, "unconfirmed-receipt-delivery")
+
+    identity = "new-receipt-change"
+    _register_receipt_change(ledger, port, target, identity, "movement_correct")
+    registered = port.movement_links[identity]
+    link = strict_json(registered["link_json"])
+    association = link["association_ref"]["evidence_id"]
+    offered = [asdict(target.fact_ref), asdict(alternate.fact_ref)]
+
+    def select(reply_id):
+        reply = replace(port.add_source(reply_id, "1"), source_timestamp=ledger._now())
+        port.sources[reply_id] = reply
+        selection = {
+            "reply_ref": instruction_ref(asdict(reply)),
+            "offered_facts": offered,
+            "choice": 1,
+        }
+        retained = port.movement_link_origins[association]
+        retained["selection"] = selection
+        link.update(format=TARGET_SELECTION_LINK, mode="target_selection", selection=selection)
+        link["association_ref"]["sha256"] = digest(retained)
+        registered["link_json"] = canonical(link)
+
+    for used in (original_action.evidence_id, "unconfirmed-receipt-delivery"):
+        select(used)
+        with pytest.raises(LifecycleError, match="fresh receipt target selection"):
+            service.expected_movement_change(
+                record_id, target.fact_ref, identity, "movement_correct"
+            )
+
+    select("fresh-menu-answer")
+    before = reader.collect()
+    proposal = _propose_receipt_change(service, port, target, identity, "movement_correct")
+    card = service.prepare_review(proposal.proposal_id, proposal.version)
+    assert card.material["target_bundle_ref"] == asdict(target.fact_ref)
+    after = reader.collect()
+    assert after.balances == before.balances
+    assert after.expense_by_currency == before.expense_by_currency
 
 
 def test_receipt_correction_then_void_retain_original_and_post_once(posted_receipt):
