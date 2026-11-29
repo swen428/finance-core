@@ -243,13 +243,20 @@ class LedgerReader:
         return _read_recorded_fields(source_id, source, processor, reference)
 
     def receipt_retained_fields_v1(
-        self, source_id: str, evidence_root: str | Path, reference: MediaOcrReference
+        self,
+        source_id: str,
+        evidence_root: str | Path,
+        reference: MediaOcrReference,
+        *,
+        parser_version: str | None = None,
     ):
         """Read an authenticated archive reference against its original captured receipt."""
         from .receipt_fields_v1 import _read_retained_recorded_fields
 
         source = self.receipt_source_v1(source_id)
-        return _read_retained_recorded_fields(source_id, source, evidence_root, reference)
+        return _read_retained_recorded_fields(
+            source_id, source, evidence_root, reference, parser_version=parser_version
+        )
 
     def receipt_manual_draft_v1(self, source_id):
         """Project a draft from exact source and manual reply on one read snapshot."""
@@ -281,13 +288,20 @@ class LedgerReader:
         return _whole_receipt_draft(source_id, source, ocr, replies)
 
     def receipt_retained_whole_draft_v1(
-        self, source_id: str, evidence_root: str | Path, reference: MediaOcrReference
+        self,
+        source_id: str,
+        evidence_root: str | Path,
+        reference: MediaOcrReference,
+        *,
+        parser_version: str | None = None,
     ) -> ReceiptWholeDraftV1:
         """Reconstruct a draft from the captured replies and an authenticated archive reference."""
         from .receipt_fields_v1 import _read_retained_recorded_fields, _whole_receipt_draft
 
         source, replies = self._read_receipt_draft_evidence_v1(source_id)
-        recorded = _read_retained_recorded_fields(source_id, source, evidence_root, reference)
+        recorded = _read_retained_recorded_fields(
+            source_id, source, evidence_root, reference, parser_version=parser_version
+        )
         return _whole_receipt_draft(source_id, source, recorded, replies)
 
     def _read_receipt_draft_evidence_v1(self, source_id):
@@ -312,6 +326,7 @@ class LedgerReader:
         processor: ReceiptMediaProcessor | None = None,
         reference: MediaOcrReference | None = None,
         retained_evidence_root: str | Path | None = None,
+        parser_version: str | None = None,
     ) -> ReceiptPaymentHandoffV1 | None:
         """Read payment choices with live OCR or the verified original archive reference."""
         from dataclasses import asdict
@@ -333,6 +348,7 @@ class LedgerReader:
                 processor,
                 reference,
                 retained_evidence_root=retained_evidence_root,
+                parser_version=parser_version,
                 verified_source=source,
             )
             draft = _project_payment_draft(source_id, source, replies, recorded)
@@ -724,7 +740,7 @@ def _verify_record(service, conn, record_id, *, _rows=None):
     from .daily_v1.movement_contracts import CORRECTION_OPENING_BASIS, _receipt_change_source_ref
     from .daily_v1.movements import (
         _reuses_receipt_change_evidence,
-        reuses_target_selection_evidence,
+        reuses_supplement_evidence,
     )
     from .daily_v1.refund_inventory_v1 import require_refund_compatible_expense_change
 
@@ -892,10 +908,10 @@ def _verify_record(service, conn, record_id, *, _rows=None):
             _rows=_rows,
         ):
             raise LifecycleError("Receipt change requires separate confirmation evidence")
-        if values.get("format") == "finance-daily-movement-v1" and reuses_target_selection_evidence(
+        if values.get("format") == "finance-daily-movement-v1" and reuses_supplement_evidence(
             fact_service, conn, expected, action.evidence_id, _rows=_rows
         ):
-            raise LifecycleError("Target selection evidence cannot be its confirmation")
+            raise LifecycleError("Clarification evidence cannot be its confirmation")
         if values.get("format") == "finance-daily-transfer-v1":
             from .daily_v1.transfer_drafts_v1 import verify_confirmed_transfer
 

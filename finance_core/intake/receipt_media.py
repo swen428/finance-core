@@ -31,7 +31,9 @@ from finance_core.intake.receipt_ocr_evidence import (
     ReceiptOcrSource,
 )
 from finance_core.parser_proposals.receipt_total_parser import (
+    MEDIA_FIELDS_PARSER_VERSIONS,
     PARSER_VERSION_MEDIA_FIELDS_V1,
+    PARSER_VERSION_MEDIA_FIELDS_V2,
     ParserOcrBlock,
     ReceiptTotalParseResult,
     parse_receipt_total,
@@ -42,6 +44,10 @@ SOURCE_BYTES = 20_000_000
 PNG_BYTES = 20_000_000
 PIXELS = 24_000_000
 DECODED_BYTES = 134_217_728
+_LARGE_RASTER_PIXELS = 50_000_000
+_LARGE_RASTER_SIDE = 8192
+_LARGE_PNG_SURFACE_BYTES = 192 * 1024**2
+_LARGE_RASTER_POLICY = "large_raster_half_v1"
 TEMP_BYTES = 268_435_456
 NORMALIZATION_SECONDS = 30.0
 _MAX_JSON = 8_000_000
@@ -49,7 +55,7 @@ _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _OPERATION = re.compile(r"media_[A-Za-z0-9_-]{1,120}\Z")
 _CODE = re.compile(r"[a-z0-9_]{1,64}\Z")
 _failure_injection_hook: Callable[[str], None] | None = None
-_DECODER_PARAMETERS = {
+_PREVIOUS_DECODER_PARAMETERS = {
     "Pillow": "13.0.0",
     "pillow-heif": "1.8.0",
     "hevc_decoder": "libde265",
@@ -64,9 +70,9 @@ _DECODER_PARAMETERS = {
     "resize": False,
     "orientation_policy": "container_once_exif_metadata_only_refused",
 }
-# Historical verification only: never selected by process() or the worker.
-_HISTORICAL_DECODER_PARAMETERS = {**_DECODER_PARAMETERS, "Pillow": "12.3.0"}
-_BOUNDS = {
+_DECODER_PARAMETERS = {**_PREVIOUS_DECODER_PARAMETERS, "resize": _LARGE_RASTER_POLICY}
+_HISTORICAL_DECODER_PARAMETERS = {**_PREVIOUS_DECODER_PARAMETERS, "Pillow": "12.3.0"}
+_PREVIOUS_BOUNDS = {
     "source_bytes": SOURCE_BYTES,
     "pixels": PIXELS,
     "decoded_bytes": DECODED_BYTES,
@@ -81,6 +87,12 @@ _BOUNDS = {
     "termination_grace_seconds": 0.25,
     "normalization_wall_seconds": NORMALIZATION_SECONDS,
     "concurrency": 1,
+}
+_BOUNDS = {
+    **_PREVIOUS_BOUNDS,
+    "large_raster_source_pixels": _LARGE_RASTER_PIXELS,
+    "large_raster_source_side": _LARGE_RASTER_SIDE,
+    "large_png_surface_bytes": _LARGE_PNG_SURFACE_BYTES,
 }
 
 
@@ -1034,7 +1046,10 @@ class ReceiptMediaProcessor:
             if time.monotonic() >= deadline:
                 return self._failure(base, "resource_rejected", "normalization_deadline")
             metadata = observed.get("normalization")
-            self._validate_normalization(metadata)
+            self._validate_normalization(
+                metadata,
+                versioned_geometry=intent["decoder_parameters"]["resize"] == _LARGE_RASTER_POLICY,
+            )
             assert isinstance(metadata, dict)
             os.fsync(png_fd)
             os.fchmod(png_fd, 0o400)
@@ -1197,7 +1212,7 @@ class ReceiptMediaProcessor:
             raise MediaIntegrityError("Aggregate temporary space exceeded its fixed bound")
 
     @staticmethod
-    def _validate_normalization(metadata: Any) -> None:
+    def _validate_normalization(metadata: Any, *, versioned_geometry: bool) -> None:
         if not isinstance(metadata, dict):
             raise MediaIntegrityError("Decoder omitted normalization metadata")
         dimensions = metadata.get("dimensions")
@@ -1224,6 +1239,50 @@ class ReceiptMediaProcessor:
             not in {"image/jpeg", "image/png", "image/heic", "image/heif"}
         ):
             raise MediaIntegrityError("Decoder normalization policy differs from fixed parameters")
+        if versioned_geometry:
+            ReceiptMediaProcessor._validate_geometry_strategy(metadata, dimensions)
+
+    @staticmethod
+    def _validate_geometry_strategy(metadata: dict[str, Any], dimensions: list[int]) -> None:
+        source = metadata.get("source_dimensions")
+        if (
+            not isinstance(source, list)
+            or len(source) != 2
+            or any(type(n) is not int or n <= 0 for n in source)
+        ):
+            raise MediaIntegrityError("Decoder source geometry is invalid")
+        strategy = metadata.get("geometry_strategy")
+        pixels = source[0] * source[1]
+        mime = metadata["detected_mime_type"]
+        if pixels <= PIXELS:
+            if strategy != "none":
+                raise MediaIntegrityError("Decoder geometry strategy differs from fixed policy")
+            if mime in {"image/heic", "image/heif"}:
+                return  # The native decoder applies container rotation and aperture.
+            expected = source
+        else:
+            strategies = {"image/jpeg": "jpeg_decode_half_v1", "image/png": "png_box_half_v1"}
+            if (
+                mime not in strategies
+                or strategy != strategies[mime]
+                or pixels > _LARGE_RASTER_PIXELS
+                or max(source) > _LARGE_RASTER_SIDE
+                or (mime == "image/png" and pixels * 4 > _LARGE_PNG_SURFACE_BYTES)
+                or metadata["source_has_alpha"]
+                or type(metadata["original_bit_depth"]) is not int
+                or metadata["original_bit_depth"] != 8
+            ):
+                raise MediaIntegrityError("Decoder geometry strategy differs from fixed policy")
+            expected = [(n + 1) // 2 for n in source]
+        orientation = metadata.get("exif_orientation")
+        if orientation is not None and (
+            type(orientation) is not int or orientation not in range(1, 9)
+        ):
+            raise MediaIntegrityError("Decoder source orientation is invalid")
+        if orientation in (5, 6, 7, 8):
+            expected = expected[::-1]
+        if dimensions != expected:
+            raise MediaIntegrityError("Decoder derivative geometry differs from fixed policy")
 
     @staticmethod
     def _verify_png_header(raw: bytes, metadata: dict[str, Any]) -> None:
@@ -1289,13 +1348,16 @@ class ReceiptMediaProcessor:
         result: dict[str, Any],
         original: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        profiles = (
+            (_DECODER_PARAMETERS, _BOUNDS),
+            (_PREVIOUS_DECODER_PARAMETERS, _PREVIOUS_BOUNDS),
+            (_HISTORICAL_DECODER_PARAMETERS, _PREVIOUS_BOUNDS),
+        )
+        # Historical profiles are read only and pair only with their original bounds.
+        parameters = _canonical(intent.get("decoder_parameters"))
+        bounds = _canonical(intent.get("bounds"))
         if (
-            _canonical(intent.get("decoder_parameters"))
-            not in (
-                _canonical(_DECODER_PARAMETERS),
-                _canonical(_HISTORICAL_DECODER_PARAMETERS),
-            )
-            or _canonical(intent.get("bounds")) != _canonical(_BOUNDS)
+            not any(parameters == _canonical(p) and bounds == _canonical(b) for p, b in profiles)
             or not isinstance(intent.get("decoder"), dict)
             or intent["decoder"].get("packages")
             != {
@@ -1313,7 +1375,10 @@ class ReceiptMediaProcessor:
         normalization = result["normalization"]
         if not isinstance(normalization, dict):
             raise MediaIntegrityError("Recorded normalization stage is malformed")
-        cls._validate_normalization(normalization.get("metadata"))
+        cls._validate_normalization(
+            normalization.get("metadata"),
+            versioned_geometry=intent["decoder_parameters"]["resize"] == _LARGE_RASTER_POLICY,
+        )
         cls._verify_png_header(png_raw, normalization["metadata"])
         if (
             original != result["original"]
@@ -1517,13 +1582,28 @@ def _read_verified_in_root(
 
 
 def _total_fields_from_verified(
-    verified: VerifiedMediaOcrEvidence, expected_original_size: int | None
+    verified: VerifiedMediaOcrEvidence,
+    expected_original_size: int | None,
+    *,
+    parser_version: str | None = None,
 ) -> ReceiptMediaTotalFieldsV1:
     if expected_original_size is not None and (
         type(expected_original_size) is not int
         or expected_original_size != verified.manifest["original"]["size_bytes"]
     ):
         raise MediaIntegrityError("Verified original size differs from receipt evidence")
+    # The verified terminal normalization parameters are bound to the original
+    # intent. Published no-resize bundles keep their original interpretation.
+    policy = verified.manifest["normalization"]["parameters"]["resize"]
+    admitted_version = (
+        PARSER_VERSION_MEDIA_FIELDS_V2
+        if policy == _LARGE_RASTER_POLICY
+        else PARSER_VERSION_MEDIA_FIELDS_V1
+    )
+    if parser_version is None:
+        parser_version = admitted_version
+    elif type(parser_version) is not str or parser_version != admitted_version:
+        raise MediaIntegrityError("Retained parser version differs from admitted receipt evidence")
     status = (
         ReceiptOcrExtractionStatus.SUCCEEDED
         if verified.blocks
@@ -1548,13 +1628,11 @@ def _total_fields_from_verified(
         fields = parse_receipt_total(
             blocks,
             extraction_status=status.value,
-            parser_version=PARSER_VERSION_MEDIA_FIELDS_V1,
+            parser_version=parser_version,
         )
     except ValueError as exc:
         raise ReceiptMediaError("Verified OCR evidence has no complete TSV layout") from exc
-    return ReceiptMediaTotalFieldsV1(
-        verified.reference, status, PARSER_VERSION_MEDIA_FIELDS_V1, fields
-    )
+    return ReceiptMediaTotalFieldsV1(verified.reference, status, parser_version, fields)
 
 
 def _read_retained_media_evidence(
@@ -1573,16 +1651,22 @@ def read_retained_media_total_fields_v1(
     reference: MediaOcrReference,
     *,
     expected_original_size: int,
+    parser_version: str | None = None,
 ) -> ReceiptMediaTotalFieldsV1:
     """Verify and parse an already authenticated reference from a staged archive cut."""
     _require_media_reference(reference)
     if type(expected_original_size) is not int or not 0 < expected_original_size <= SOURCE_BYTES:
         raise ReceiptMediaError("Exact expected original size is required")
     verified = _read_retained_media_evidence(evidence_root, reference)
-    return _total_fields_from_verified(verified, expected_original_size)
+    return _total_fields_from_verified(
+        verified, expected_original_size, parser_version=parser_version
+    )
 
 
 __all__ = [
+    "MEDIA_FIELDS_PARSER_VERSIONS",
+    "PARSER_VERSION_MEDIA_FIELDS_V1",
+    "PARSER_VERSION_MEDIA_FIELDS_V2",
     "ReceiptMediaProcessor",
     "ReceiptMediaError",
     "MediaIntegrityError",

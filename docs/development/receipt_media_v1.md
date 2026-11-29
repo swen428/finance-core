@@ -15,12 +15,13 @@ unit tests with synthetic decoder or OCR fault adapters.
 
 ## Execution and historical read compatibility
 
-New decoding admits only the exact Pillow13.0.0/pillow-heif1.8.0 installation.
-`read_verified()` also admits the complete former Pillow12.3.0 normalization
-parameter profile, with exact JSON value types and unchanged bounds. It still
-checks every original, declaration, PNG, OCR and terminal member, their hashes,
-links, permissions and operation custody. Historical read does not invoke a
-decoder or OCR, change bytes, relabel identity or migrate a fingerprint.
+New decoding uses the `large_raster_half_v1` resize policy with the exact
+Pillow 13.0.0 and pillow-heif 1.8.0 installation. `read_verified()` also
+admits the complete former no-resize parameter profiles for Pillow 12.3.0 and
+13.0.0, each paired with the original bounds and exact JSON value types. It
+checks every original, declaration, PNG, OCR and terminal member, along with
+their hashes, links, permissions and operation custody. Historical reads verify
+the original fingerprints using the evidence already retained.
 
 Reusing an old operation ID with a new decoder/code installation conflicts,
 including an old failed or UNKNOWN operation. It cannot retry decoding under
@@ -103,10 +104,25 @@ is RGB8, compression level 6, `optimize=False`, with no metadata forwarded.
 Alpha is composited onto an explicit fixed white matte so invisible RGB cannot
 become visible receipt amounts merely by dropping alpha. This policy is bound
 in the parameters and normalization metadata.
-There is no geometry resize, adaptive quality reduction, format fallback or
-claim of HDR/color fidelity. Unsupported greater-than-10-bit layouts are
-refused. Crop/rotation/mirroring specified by the original container are
-recorded as geometry transforms, not an adaptive image reduction.
+Raster sources of up to 24,000,000 pixels retain their original resolution.
+Static JPEG and PNG can use the large raster policy above 24,000,000 pixels
+and up to 50,000,000 pixels, with a limit of 8,192 pixels on either side.
+
+- The 8-bit baseline three-component JPEG path requests native half-resolution
+  decoding and checks the actual reduced dimensions before loading pixels.
+- The noninterlaced RGB8 PNG path checks the four-byte-per-pixel RGB memory
+  surface before load, applies a fixed two-by-two box reduction and releases
+  the source surface before orientation or encoding. PNG with transparency
+  or animation is outside this path.
+
+Both paths round each half dimension up when the source dimension is odd, then
+apply the validated EXIF orientation once. The manifest binds unrotated
+`source_dimensions`, final PNG `dimensions`, and `geometry_strategy`, with values
+`jpeg_decode_half_v1`, `png_box_half_v1` or `none`. HEIF aperture and orientation
+continue to be recorded as container transforms. Oversize HEIC/HEIF, unsupported
+large raster layouts, and requests that exceed processing limits remain
+eligible for a consumer's manual completion flow with the received bytes
+retained. Reduced resolution can affect OCR of fine details.
 
 ## Independent resource boundaries
 
@@ -115,6 +131,9 @@ recorded as geometry transforms, not an adaptive image reduction.
 | Actual captured input | 20,000,000 bytes |
 | Decoded image pixels | 24,000,000 |
 | Decoded plane bytes | 134,217,728 |
+| Large JPEG/PNG source pixels | 50,000,000 |
+| Large JPEG/PNG source longest side | 8,192 pixels |
+| Large PNG RGB source surface | 201,326,592 bytes |
 | PNG derivative | 20,000,000 bytes |
 | Aggregate operation temporary files | 268,435,456 bytes |
 | Decoder address space | 536,870,912 bytes |
@@ -243,8 +262,9 @@ capability by itself. Missing, wrong or tampered references/members refuse.
 `read_total_fields_v1(reference)` verifies the same complete bundle before
 reading total, currency, date and merchant suggestions. It requires complete
 TSV positions and hierarchy for text-bearing results and returns the original
-reference, OCR status, parser version `media-fields-v1`, and the parser's field
-excerpts and block indexes.
+reference, OCR status, parser version, and the parser's field excerpts and
+block indexes. The verified `large_raster_half_v1` normalization policy uses
+`media-fields-v2`. Published no-resize profiles use `media-fields-v1`.
 `no_text` leaves all fields empty. A numeric total line must contain one
 complete unsigned amount after the total label, with an explicit currency
 marker for the amount to resolve. Conflicts, split digits, negative totals,
@@ -252,6 +272,17 @@ and unrecognized formatting leave the amount unresolved, even if a
 different line contains a well-formed total. The read uses a fixed decimal
 context and accepts explicit MYR under the Money Contract, including
 `RM12.34` and `RM 12.34`, while preserving the original evidence excerpt.
+Version `media-fields-v2` also checks independent Chinese total rows headed by
+`合计`, `合計`, `总计`, or `總計` within the verified TSV hierarchy, including
+labels the engine splits into separate words. A different amount, conflicting
+currency markers, or malformed amount on such a row leaves both amount and
+currency unresolved for manual completion. Repeating the same amount without
+a currency marker leaves the explicit currency and evidence from the English
+total eligible for suggestion. The Chinese rows corroborate the English total.
+When corroborating an English total, the parser checks every numeric row that
+begins with one of these labels. Unrecognized currency notation and annotations
+on a total keep it pending for manual completion. Explicit standalone subtotals,
+taxes, discounts, counts, points, and percentages are excluded.
 The legacy parser versions `v1` and `v2` retain their original interpretation.
 
 Other engine layouts and unavailable or failed media references require a
@@ -453,6 +484,10 @@ operation identity before reopening and parsing the media evidence. Two
 independent messages with byte-identical images keep separate OCR identities.
 The returned suggestions include their parser evidence and carry no write
 authority. OCR absence or ambiguity remains eligible for manual completion.
+When reopening a signed OCR registration for archive, draft, payment or review
+readback, its authenticated `parser_version` must match the verified normalization
+policy. Published no-resize bundles keep `media-fields-v1`. Bundles using
+`large_raster_half_v1` require `media-fields-v2`.
 
 `LedgerReader.receipt_whole_draft_v1` reads those suggestions together with
 authenticated manual replies for that original message. It labels each displayed

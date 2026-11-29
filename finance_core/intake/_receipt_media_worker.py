@@ -20,6 +20,9 @@ MAX_SOURCE = 20_000_000
 MAX_PIXELS = 24_000_000
 MAX_DECODED = 134_217_728
 MAX_PNG = 20_000_000
+MAX_LARGE_RASTER_PIXELS = 50_000_000
+MAX_LARGE_RASTER_SIDE = 8192
+MAX_LARGE_PNG_SURFACE = 192 * 1024**2
 VERSIONS = {"Pillow": "13.0.0", "pillow-heif": "1.8.0"}
 
 
@@ -178,9 +181,71 @@ def geometry(width: int, height: int, channels: int = 4, bits: int = 8) -> None:
         raise Refused("resource_rejected", "decoded_byte_limit")
 
 
+def large_geometry(width: int, height: int) -> None:
+    if width * height > MAX_LARGE_RASTER_PIXELS:
+        raise Refused("resource_rejected", "decoded_pixel_limit")
+    if max(width, height) > MAX_LARGE_RASTER_SIDE:
+        raise Refused("resource_rejected", "source_side_limit")
+
+
+def png_pixel_limit(raw: bytes) -> int:
+    if len(raw) < 33 or raw[8:16] != b"\0\0\0\rIHDR":
+        raise Refused("unsupported_input", "decode_invalid")
+    width, height = struct.unpack_from(">II", raw, 16)
+    if width * height <= MAX_PIXELS:
+        return MAX_PIXELS
+    large_geometry(width, height)
+    if raw[24:29] != b"\x08\x02\0\0\0":
+        raise Refused("unsupported_input", "large_raster_layout_unsupported")
+    # Pillow RGB storage uses four bytes per pixel. Check before loading a plane.
+    if width * height * 4 > MAX_LARGE_PNG_SURFACE:
+        raise Refused("resource_rejected", "decoded_byte_limit")
+    # Check the whole bounded chunk stream before allowing Pillow a larger canvas.
+    offset = 33
+    while len(raw) - offset >= 12:
+        size, kind = struct.unpack_from(">I4s", raw, offset)
+        offset += size + 12
+        if offset > len(raw):
+            break
+        if kind == b"IHDR":
+            break
+        if kind in {b"acTL", b"fcTL", b"fdAT"}:
+            raise Refused("unsupported_input", "multiple_frames")
+        if kind == b"tRNS":
+            raise Refused("unsupported_input", "large_raster_layout_unsupported")
+        if kind == b"IEND" and size == 0 and offset == len(raw):
+            return MAX_LARGE_RASTER_PIXELS
+    raise Refused("unsupported_input", "decode_invalid")
+
+
+def has_baseline_jpeg_frame(raw: bytes) -> bool:
+    """Require a single baseline frame in the bounded header up to the first scan."""
+    offset = 2
+    saw_frame = False
+    while offset < len(raw) and raw[offset] == 0xFF:
+        while offset < len(raw) and raw[offset] == 0xFF:
+            offset += 1
+        if offset + 2 >= len(raw):
+            break
+        marker = raw[offset]
+        if 0xC0 <= marker <= 0xCF and marker not in {0xC4, 0xC8, 0xCC}:
+            if saw_frame or marker != 0xC0:
+                return False
+            saw_frame = True
+        if marker == 0xDA:
+            return saw_frame
+        if marker in {0, 0xD8, 0xD9}:
+            break
+        size = struct.unpack_from(">H", raw, offset + 1)[0]
+        if size < 2:
+            break
+        offset += size + 1
+    return False
+
+
 def normalize(source_fd: int, output_fd: int, declaration: dict) -> dict:
     import pillow_heif
-    from PIL import Image, ImageFile
+    from PIL import Image, ImageFile, JpegImagePlugin
 
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
     ImageFile.LOAD_TRUNCATED_IMAGES = False
@@ -208,6 +273,7 @@ def normalize(source_fd: int, output_fd: int, declaration: dict) -> dict:
         if suffixes and suffixes[-1].lower() not in allowed[detected]:
             raise Refused("unsupported_input", "filename_type_mismatch")
     transforms, original_bits, color = [], 8, {}
+    geometry_strategy = "none"
     if detected in {"image/heic", "image/heif"}:
         pillow_heif.options.DECODE_THREADS = 1
         pillow_heif.options.DISABLE_SECURITY_LIMITS = False
@@ -257,18 +323,43 @@ def normalize(source_fd: int, output_fd: int, declaration: dict) -> dict:
             raise Refused("resource_rejected", "decoded_byte_limit")
         policy = "heif_container_once_metadata_removed"
     else:
+        raster_format = {"image/jpeg": "JPEG", "image/png": "PNG"}[detected]
+        Image.MAX_IMAGE_PIXELS = (
+            png_pixel_limit(raw) if raster_format == "PNG" else MAX_LARGE_RASTER_PIXELS
+        )
         try:
-            image = Image.open(io.BytesIO(raw), formats=["JPEG", "PNG"])
+            image = Image.open(io.BytesIO(raw), formats=[raster_format])
         except (Image.DecompressionBombWarning, Image.DecompressionBombError):
             raise Refused("resource_rejected", "decoded_pixel_limit") from None
-        if image.format != {"image/jpeg": "JPEG", "image/png": "PNG"}[detected]:
+        if image.format != raster_format:
             raise Refused("unsupported_input", "format_mismatch")
         if getattr(image, "n_frames", 1) != 1:
             raise Refused("unsupported_input", "multiple_frames")
         before = list(image.size)
         if image.mode not in {"1", "L", "LA", "P", "RGB", "RGBA", "CMYK"}:
             raise Refused("unsupported_input", "pixel_mode_unsupported")
-        geometry(*image.size)
+        if image.width * image.height <= MAX_PIXELS:
+            geometry(*image.size)
+        else:
+            large_geometry(*image.size)
+            if image.mode != "RGB":
+                raise Refused("unsupported_input", "large_raster_layout_unsupported")
+            half_size = ((image.width + 1) // 2, (image.height + 1) // 2)
+            geometry(*half_size)
+            if raster_format == "JPEG":
+                if (
+                    not isinstance(image, JpegImagePlugin.JpegImageFile)
+                    or not has_baseline_jpeg_frame(raw)
+                    or image.bits != 8
+                    or image.layers != 3
+                ):
+                    raise Refused("unsupported_input", "large_raster_layout_unsupported")
+                image.draft(None, (image.width // 2, image.height // 2))
+                if image.size != half_size or image.decoderconfig != (2, 0):
+                    raise Refused("unsupported_input", "jpeg_reduced_geometry_unavailable")
+                geometry_strategy = "jpeg_decode_half_v1"
+            else:
+                geometry_strategy = "png_box_half_v1"
         # eXIf/XMP may follow PNG IDAT; observe metadata after strict bounded load.
         image.load()
         icc = image.info.get("icc_profile")
@@ -280,6 +371,14 @@ def normalize(source_fd: int, output_fd: int, declaration: dict) -> dict:
         # XMP-only raster orientation is not silently substituted for EXIF.
         if exif is None and xmp not in (None, 1):
             raise Refused("unsupported_input", "ambiguous_orientation")
+        if geometry_strategy == "png_box_half_v1":
+            try:
+                reduced = image.reduce(2)
+            finally:
+                image.close()
+            image = reduced
+            if image.size != half_size:
+                raise Refused("unsupported_input", "png_reduced_geometry_invalid")
         transposes = {
             2: Image.Transpose.FLIP_LEFT_RIGHT,
             3: Image.Transpose.ROTATE_180,
@@ -300,10 +399,10 @@ def normalize(source_fd: int, output_fd: int, declaration: dict) -> dict:
         rgba = image.convert("RGBA")
         image = Image.new("RGB", rgba.size, (255, 255, 255))
         image.paste(rgba, mask=rgba.getchannel("A"))
-    else:
+    elif image.mode != "RGB":
         image = image.convert("RGB")
     geometry(*image.size, channels=3)
-    # No metadata forwarded; fixed compression, no resizing or lossy PNG stage.
+    # No metadata forwarded; fixed compression and lossless encoding of the derivative.
     image.info.clear()
     with os.fdopen(os.dup(output_fd), "wb") as output:
         image.save(
@@ -323,6 +422,7 @@ def normalize(source_fd: int, output_fd: int, declaration: dict) -> dict:
         "detected_mime_type": detected,
         "source_dimensions": before,
         "dimensions": list(image.size),
+        "geometry_strategy": geometry_strategy,
         "original_bit_depth": original_bits,
         "output_mode": "RGB",
         "alpha_policy": "white_matte",
