@@ -42,6 +42,8 @@ PARSER_VERSION = "v1"
 PARSER_VERSION_TSV_HIERARCHY = "v2"
 PARSER_CONTRACT_VERSION_TSV_HIERARCHY = "receipt-total-proposal-tsv-hierarchy-v2"
 PARSER_VERSION_MEDIA_FIELDS_V1 = "media-fields-v1"
+PARSER_VERSION_MEDIA_FIELDS_V2 = "media-fields-v2"
+MEDIA_FIELDS_PARSER_VERSIONS = (PARSER_VERSION_MEDIA_FIELDS_V1, PARSER_VERSION_MEDIA_FIELDS_V2)
 
 PROPOSAL_INTENT = "personal_expense_log"
 PROPOSAL_TRANSACTION_TYPE = "personal_expense"
@@ -98,6 +100,9 @@ _NUM_RE = re.compile(rf"(?<![\dA-Za-z.,])({_AMOUNT_TOKEN_PATTERN})(?![\dA-Za-z.,
 
 # Explicit total labels only; SUBTOTAL is excluded by the negative lookbehind.
 _TOTAL_LABEL_RE = re.compile(r"(?<![A-Z])(GRAND\s+TOTAL|NET\s+TOTAL|AMOUNT\s+DUE|TOTAL)(?![A-Z])")
+_CHINESE_MEDIA_TOTAL_LABEL_RE = re.compile(
+    r"^\s*(?:合|[总總])\s*[计計](?:\s*[:：])?(?=\s*[-+－＋–−($A-Z\d])"
+)
 
 _NEGATIVE_KEYWORDS = (
     "SUBTOTAL",
@@ -298,7 +303,7 @@ def parse_receipt_total(
     if parser_version not in (
         PARSER_VERSION,
         PARSER_VERSION_TSV_HIERARCHY,
-        PARSER_VERSION_MEDIA_FIELDS_V1,
+        *MEDIA_FIELDS_PARSER_VERSIONS,
     ):
         raise ValueError("Unknown receipt total parser version.")
     flags = _FlagSet()
@@ -321,7 +326,7 @@ def parse_receipt_total(
         if block.confidence_scaled is not None
     }
 
-    media_fields = parser_version == PARSER_VERSION_MEDIA_FIELDS_V1
+    media_fields = parser_version in MEDIA_FIELDS_PARSER_VERSIONS
     # The same media evidence must yield the same amount even if the caller
     # changed Decimal precision or traps. Legacy parsers keep their context.
     amount_context = (
@@ -342,7 +347,11 @@ def parse_receipt_total(
     )
     with amount_context:
         amount_field, currency_field = _parse_total(
-            lines, confidence_by_seq, flags, media_fields=media_fields
+            lines,
+            confidence_by_seq,
+            flags,
+            media_fields=media_fields,
+            check_chinese_totals=parser_version == PARSER_VERSION_MEDIA_FIELDS_V2,
         )
     date_field = _parse_date(lines, confidence_by_seq, flags)
     merchant_field = _parse_merchant(lines, confidence_by_seq, flags)
@@ -480,6 +489,7 @@ def _parse_total(
     flags: _FlagSet,
     *,
     media_fields: bool,
+    check_chinese_totals: bool,
 ) -> tuple[ParsedField, ParsedField]:
     # candidate -> (currency_marker, decimal_str) mapped to the supporting line.
     candidates: dict[tuple[str | None, str], _Line] = {}
@@ -509,6 +519,10 @@ def _parse_total(
         return _empty_field(), _empty_field()
 
     (currency_marker, decimal_str), line = next(iter(candidates.items()))
+    if check_chinese_totals and _bilingual_total_unresolved(
+        lines, currency_marker, decimal_str, flags
+    ):
+        return _empty_field(), _empty_field()
     confidence = _line_confidence(line, confidence_by_seq)
     excerpt = _excerpt(line.text)
     seqs = line.block_sequence_indexes
@@ -567,11 +581,18 @@ def _extract_media_line_total(upper_line: str, flags: _FlagSet) -> tuple[str | N
     # OCR can join a nearby word to the line before the label. Skip only plain
     # words there, with no competing number, currency marker or sign.
     leading_words = upper_line[: label.start()].split()
-    value = _MEDIA_TOTAL_VALUE_RE.fullmatch(upper_line[label.end() :])
-    if value is None or any(
+    if any(
         not word.isalpha() or word in _RECOGNIZED_CURRENCY_CODES or word == "RM"
         for word in leading_words
     ):
+        flags.add(FLAG_TOTAL_AMOUNT_INVALID)
+        return None
+    return _extract_media_total_value(upper_line[label.end() :], flags)
+
+
+def _extract_media_total_value(value_text: str, flags: _FlagSet) -> tuple[str | None, str] | None:
+    value = _MEDIA_TOTAL_VALUE_RE.fullmatch(value_text)
+    if value is None:
         flags.add(FLAG_TOTAL_AMOUNT_INVALID)
         return None
     before = value["before"]
@@ -582,6 +603,35 @@ def _extract_media_line_total(upper_line: str, flags: _FlagSet) -> tuple[str | N
         flags.add(FLAG_CONFLICTING_TOTALS)
         return None
     return left or right, value["amount"].replace(",", "")
+
+
+def _bilingual_total_unresolved(
+    lines: Sequence[_Line], currency: str | None, amount: str, flags: _FlagSet
+) -> bool:
+    """Check parallel total rows without using them as a new source for the proposal."""
+    for line in lines:
+        label = _CHINESE_MEDIA_TOTAL_LABEL_RE.match(line.upper)
+        if (
+            label is None
+            or any(keyword in line.upper for keyword in _NEGATIVE_KEYWORDS)
+            or not any(character.isdecimal() for character in line.upper)
+        ):
+            continue
+        other = _extract_media_total_value(line.upper[label.end() :], flags)
+        if other is None:
+            return True
+        other_currency, other_amount = other
+        try:
+            amounts_differ = money_decimal(amount) != money_decimal(other_amount)
+        except (MoneyValidationError, DecimalException):
+            flags.add(FLAG_TOTAL_AMOUNT_INVALID)
+            return True
+        if amounts_differ or (
+            currency is not None and other_currency is not None and currency != other_currency
+        ):
+            flags.add(FLAG_CONFLICTING_TOTALS)
+            return True
+    return False
 
 
 def _extract_line_total(upper_line: str) -> tuple[str | None, str] | None:

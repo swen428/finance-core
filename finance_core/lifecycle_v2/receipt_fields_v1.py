@@ -136,12 +136,17 @@ def _read_retained_recorded_fields(
     source: VerifiedReceiptSourceV1,
     evidence_root: str | Path,
     reference: MediaOcrReference,
+    *,
+    parser_version: str | None = None,
 ) -> RecordedReceiptFieldsV1:
     from finance_core.intake.receipt_media import read_retained_media_total_fields_v1
 
     _require_source_media_reference(source, reference)
     suggestions = read_retained_media_total_fields_v1(
-        evidence_root, reference, expected_original_size=source.original_size_bytes
+        evidence_root,
+        reference,
+        expected_original_size=source.original_size_bytes,
+        parser_version=parser_version,
     )
     return RecordedReceiptFieldsV1(source_id, source.original_message_sha256, suggestions)
 
@@ -153,6 +158,7 @@ def _read_optional_recorded_fields(
     reference: MediaOcrReference | None,
     *,
     retained_evidence_root: str | Path | None = None,
+    parser_version: str | None = None,
     verified_source: VerifiedReceiptSourceV1 | None = None,
 ) -> tuple[VerifiedReceiptSourceV1, RecordedReceiptFieldsV1] | None:
     if retained_evidence_root is not None:
@@ -160,8 +166,10 @@ def _read_optional_recorded_fields(
             raise LifecycleError("Supply only the retained receipt evidence and exact reference")
         source = verified_source or reader.receipt_source_v1(source_id)
         return source, _read_retained_recorded_fields(
-            source_id, source, retained_evidence_root, reference
+            source_id, source, retained_evidence_root, reference, parser_version=parser_version
         )
+    if parser_version is not None:
+        raise LifecycleError("A retained receipt reference is required to replay a parser version")
     if (processor is None) != (reference is None):
         raise LifecycleError("Supply the exact receipt media processor and reference together")
     if processor is None or reference is None:

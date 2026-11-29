@@ -131,6 +131,48 @@ def _complete_ocr_result(
     return ReceiptOcrEngineResult(ReceiptOcrExtractionStatus.SUCCEEDED, blocks, "ok")
 
 
+def _bilingual_ocr_result(
+    _source,
+    *,
+    limits,
+    deadline,
+    english_amount="12.60",
+    chinese_lines=(("合计", "12.50"),),
+    transaction_date="2026-11-29",
+):
+    # Preserve the native 24px line hierarchy, including the repeated line
+    # number of the Chinese total in a separate paragraph.
+    lines = (
+        (0, 0, ("EXAMPLE", "CAFE")),
+        (0, 1, (transaction_date,)),
+        (0, 2, ("TOTAL", "SGD", english_amount)),
+        (0, 3, ("示例", "咖啡", "收据")),
+        *((1, line, words) for line, words in enumerate(chinese_lines)),
+    )
+    blocks = []
+    for row, (paragraph, line, words) in enumerate(lines):
+        for column, word in enumerate(words):
+            blocks.append(
+                ReceiptOcrBlock(
+                    len(blocks),
+                    0,
+                    0,
+                    paragraph,
+                    line,
+                    column,
+                    word,
+                    300 + column * 35,
+                    212 + row * 24 + column,
+                    30,
+                    9,
+                    4032,
+                    3024,
+                    9000,
+                )
+            )
+    return ReceiptOcrEngineResult(ReceiptOcrExtractionStatus.SUCCEEDED, tuple(blocks), "ok")
+
+
 def test_recorded_receipt_fields_are_bound_to_one_original_message(seam, live, monkeypatch):
     from finance_core.lifecycle_v2 import (
         LifecycleError,
@@ -689,7 +731,7 @@ def test_read_total_fields_from_verified_local_receipt(seam, monkeypatch, sample
         suggested = processor.read_total_fields_v1(result.reference)
     assert suggested.reference == result.reference
     assert suggested.reference.original_sha256 == hashlib.sha256(raw).hexdigest()
-    assert suggested.parser_version == "media-fields-v1"
+    assert suggested.parser_version == media.PARSER_VERSION_MEDIA_FIELDS_V2
     fields = suggested.fields
     if sample == "no_text":
         assert suggested.ocr_status is ReceiptOcrExtractionStatus.NO_TEXT
@@ -729,6 +771,74 @@ def test_read_total_fields_from_verified_local_receipt(seam, monkeypatch, sample
     with pytest.raises(media.MediaIntegrityError):
         processor.read_total_fields_v1(replace(result.reference, original_sha256="f" * 64))
     assert len(calls) == len(worker_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("english_amount", "chinese_lines", "expected_flag"),
+    [
+        ("12.60", (("合计", "12.50"),), "conflicting_total_candidates"),
+        ("12.50", (("合计", "12.50"),), None),
+        ("12.50", (("總", "計", "：", "12.5"),), None),
+        ("12.50", (("合計：SGD", "12.50"),), None),
+        ("12.50", (("合計", "USD", "12.50"),), "conflicting_total_candidates"),
+        ("12.50", (("总计", "12", ".50"),), "total_amount_invalid"),
+        (
+            "12.50",
+            (
+                ("小计", "8.00"),
+                ("稅費合計", "3.10"),
+                ("折扣合計", "1.00"),
+                ("合计：稅費", "1.60"),
+                ("合計 TAX", "1.60"),
+                ("合计",),
+                ("12.60",),
+            ),
+            None,
+        ),
+    ],
+)
+def test_bilingual_totals_from_verified_tsv_rows(
+    seam, monkeypatch, english_amount, chinese_lines, expected_flag
+):
+    processor, engine, request, _, evidence, raw, worker_calls = seam
+    monkeypatch.setattr(
+        engine,
+        "extract",
+        lambda *args, **kwargs: _bilingual_ocr_result(
+            *args, **kwargs, english_amount=english_amount, chinese_lines=chinese_lines
+        ),
+    )
+    reference = processor.process(**request).reference
+    assert reference is not None
+    current = processor.read_total_fields_v1(reference)
+    assert current.parser_version == media.PARSER_VERSION_MEDIA_FIELDS_V2
+    assert current.fields.merchant.value == "EXAMPLE CAFE"
+    assert current.fields.transaction_date.value == "2026-11-29"
+    if expected_flag is None:
+        assert current.fields.ambiguity_flags == ()
+        assert current.fields.amount.value == english_amount
+        assert current.fields.currency.value == "SGD"
+        assert current.fields.amount.block_sequence_indexes == (3, 4, 5)
+    else:
+        assert current.fields.ambiguity_flags == (expected_flag,)
+        assert current.fields.amount.value is None and current.fields.currency.value is None
+    assert (
+        media.read_retained_media_total_fields_v1(
+            evidence, reference, expected_original_size=len(raw)
+        )
+        == current
+    )
+    historical = media.read_retained_media_total_fields_v1(
+        evidence,
+        reference,
+        expected_original_size=len(raw),
+        parser_version=media.PARSER_VERSION_MEDIA_FIELDS_V1,
+    )
+    assert historical.parser_version == media.PARSER_VERSION_MEDIA_FIELDS_V1
+    assert historical.fields.amount.value == english_amount
+    assert historical.fields.currency.value == "SGD"
+    assert historical.fields.ambiguity_flags == ()
+    assert len(worker_calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -1681,6 +1791,26 @@ def test_large_raster_unqualified_layout_refused_before_load(
     assert (tmp_path / "result.png").stat().st_size == 0
 
 
+def test_large_raster_path_rejects_animated_png_before_decode(
+    tmp_path, monkeypatch, normalize_raster_locally
+):
+    from PIL import ImageFile
+
+    from finance_core.intake import _receipt_media_worker as worker
+
+    original = tmp_path / "animated.png"
+    with Image.new("RGB", (32, 32), "white") as first, Image.new("RGB", (32, 32), "black") as last:
+        first.save(original, save_all=True, append_images=[last], duration=100)
+    monkeypatch.setattr(worker, "MAX_PIXELS", 100)
+    monkeypatch.setattr(
+        ImageFile.ImageFile, "load", lambda *_: pytest.fail("Animated receipt reached pixel decode")
+    )
+    with pytest.raises(worker.Refused) as rejected:
+        normalize_raster_locally(original)
+    assert (rejected.value.status, rejected.value.code) == ("unsupported_input", "multiple_frames")
+    assert (tmp_path / "result.png").stat().st_size == 0
+
+
 def test_large_jpeg_actual_reduced_geometry_required_before_load(
     tmp_path, monkeypatch, normalize_raster_locally
 ):
@@ -2147,6 +2277,16 @@ def test_historical_decoder_profile_is_read_only_without_worker_or_ocr(seam, mon
     assert verified.manifest["normalization"]["parameters"]["Pillow"] == version
     assert verified.manifest["normalization"]["parameters"]["resize"] is False
     assert "geometry_strategy" not in verified.manifest["normalization"]["metadata"]
+    assert processor.read_total_fields_v1(reference).parser_version == (
+        media.PARSER_VERSION_MEDIA_FIELDS_V1
+    )
+    with pytest.raises(media.MediaIntegrityError, match="Retained parser version differs"):
+        media.read_retained_media_total_fields_v1(
+            evidence,
+            reference,
+            expected_original_size=request["expected_source_size"],
+            parser_version=media.PARSER_VERSION_MEDIA_FIELDS_V2,
+        )
     with pytest.raises(media.MediaOperationConflictError):
         processor.process(**request)
     assert engine.calls == len(worker_calls) == 1

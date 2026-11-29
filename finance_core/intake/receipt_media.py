@@ -31,7 +31,9 @@ from finance_core.intake.receipt_ocr_evidence import (
     ReceiptOcrSource,
 )
 from finance_core.parser_proposals.receipt_total_parser import (
+    MEDIA_FIELDS_PARSER_VERSIONS,
     PARSER_VERSION_MEDIA_FIELDS_V1,
+    PARSER_VERSION_MEDIA_FIELDS_V2,
     ParserOcrBlock,
     ReceiptTotalParseResult,
     parse_receipt_total,
@@ -1580,13 +1582,31 @@ def _read_verified_in_root(
 
 
 def _total_fields_from_verified(
-    verified: VerifiedMediaOcrEvidence, expected_original_size: int | None
+    verified: VerifiedMediaOcrEvidence,
+    expected_original_size: int | None,
+    *,
+    parser_version: str | None = None,
 ) -> ReceiptMediaTotalFieldsV1:
     if expected_original_size is not None and (
         type(expected_original_size) is not int
         or expected_original_size != verified.manifest["original"]["size_bytes"]
     ):
         raise MediaIntegrityError("Verified original size differs from receipt evidence")
+    # The verified terminal normalization parameters are bound to the original
+    # intent. Published no-resize bundles keep their original interpretation.
+    policy = verified.manifest["normalization"]["parameters"]["resize"]
+    admitted_version = (
+        PARSER_VERSION_MEDIA_FIELDS_V2
+        if policy == _LARGE_RASTER_POLICY
+        else PARSER_VERSION_MEDIA_FIELDS_V1
+    )
+    if parser_version is None:
+        parser_version = admitted_version
+    elif type(parser_version) is not str or parser_version not in (
+        PARSER_VERSION_MEDIA_FIELDS_V1,
+        admitted_version,
+    ):
+        raise MediaIntegrityError("Retained parser version differs from admitted receipt evidence")
     status = (
         ReceiptOcrExtractionStatus.SUCCEEDED
         if verified.blocks
@@ -1611,13 +1631,11 @@ def _total_fields_from_verified(
         fields = parse_receipt_total(
             blocks,
             extraction_status=status.value,
-            parser_version=PARSER_VERSION_MEDIA_FIELDS_V1,
+            parser_version=parser_version,
         )
     except ValueError as exc:
         raise ReceiptMediaError("Verified OCR evidence has no complete TSV layout") from exc
-    return ReceiptMediaTotalFieldsV1(
-        verified.reference, status, PARSER_VERSION_MEDIA_FIELDS_V1, fields
-    )
+    return ReceiptMediaTotalFieldsV1(verified.reference, status, parser_version, fields)
 
 
 def _read_retained_media_evidence(
@@ -1636,16 +1654,22 @@ def read_retained_media_total_fields_v1(
     reference: MediaOcrReference,
     *,
     expected_original_size: int,
+    parser_version: str | None = None,
 ) -> ReceiptMediaTotalFieldsV1:
     """Verify and parse an already authenticated reference from a staged archive cut."""
     _require_media_reference(reference)
     if type(expected_original_size) is not int or not 0 < expected_original_size <= SOURCE_BYTES:
         raise ReceiptMediaError("Exact expected original size is required")
     verified = _read_retained_media_evidence(evidence_root, reference)
-    return _total_fields_from_verified(verified, expected_original_size)
+    return _total_fields_from_verified(
+        verified, expected_original_size, parser_version=parser_version
+    )
 
 
 __all__ = [
+    "MEDIA_FIELDS_PARSER_VERSIONS",
+    "PARSER_VERSION_MEDIA_FIELDS_V1",
+    "PARSER_VERSION_MEDIA_FIELDS_V2",
     "ReceiptMediaProcessor",
     "ReceiptMediaError",
     "MediaIntegrityError",

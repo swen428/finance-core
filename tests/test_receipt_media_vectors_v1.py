@@ -512,6 +512,18 @@ def test_actual_linux_large_receipt_raster(
     assert metadata["source_dimensions"] == list(dimensions)
     assert metadata["dimensions"] == [4032, 3024]
     assert metadata["geometry_strategy"] == strategy
+    fields = processor.read_total_fields_v1(
+        result.reference, expected_original_size=len(source_raw)
+    ).fields
+    assert fields.amount.value == "12.50"
+    assert fields.currency.value == "HKD"
+    assert fields.transaction_date.value == "2026-10-01"
+    assert fields.amount.block_sequence_indexes and fields.currency.block_sequence_indexes
+    proof["total_fields"] = {
+        "amount": fields.amount.value,
+        "currency": fields.currency.value,
+        "transaction_date": fields.transaction_date.value,
+    }
     _write_proof(case_root / "proof.json", proof)
 
 

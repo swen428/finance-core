@@ -8,7 +8,7 @@ from pathlib import Path
 from finance_core.intake.attachment_publication import AttachmentPublicationError
 from finance_core.intake.receipt_media import (
     _MAX_JSON,
-    PARSER_VERSION_MEDIA_FIELDS_V1,
+    MEDIA_FIELDS_PARSER_VERSIONS,
     PNG_BYTES,
     SOURCE_BYTES,
     MediaOcrReference,
@@ -109,7 +109,7 @@ class VerifiedReceiptOcrRegistrationV1:
             or self.prepared_evidence_sha256 == self.registration_evidence_sha256
             or type(self.reference) is not MediaOcrReference
             or type(self.parser_version) is not str
-            or self.parser_version != PARSER_VERSION_MEDIA_FIELDS_V1
+            or self.parser_version not in MEDIA_FIELDS_PARSER_VERSIONS
             or type(self.members) is not tuple
             or len(self.members) != len(_MEMBER_LIMITS)
             or any(type(member) is not ReceiptOcrMemberIdentityV1 for member in self.members)
@@ -213,7 +213,9 @@ def _read_registered_fields(source_id, source, registration, evidence_root):
         actual = sorted(verified.inventory, key=lambda item: item["name"])
         if actual != [asdict(item) for item in registration.members]:
             raise LifecycleError("OCR members differ from the signed registration")
-        suggestions = _total_fields_from_verified(verified, source.original_size_bytes)
+        suggestions = _total_fields_from_verified(
+            verified, source.original_size_bytes, parser_version=registration.parser_version
+        )
     except (AttachmentPublicationError, OSError, ReceiptMediaError):
         raise LifecycleError("Retained receipt OCR evidence cannot be verified") from None
     return RecordedReceiptFieldsV1(source_id, source.original_message_sha256, suggestions)

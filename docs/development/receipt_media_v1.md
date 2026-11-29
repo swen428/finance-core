@@ -262,8 +262,9 @@ capability by itself. Missing, wrong or tampered references/members refuse.
 `read_total_fields_v1(reference)` verifies the same complete bundle before
 reading total, currency, date and merchant suggestions. It requires complete
 TSV positions and hierarchy for text-bearing results and returns the original
-reference, OCR status, parser version `media-fields-v1`, and the parser's field
-excerpts and block indexes.
+reference, OCR status, parser version, and the parser's field excerpts and
+block indexes. The verified `large_raster_half_v1` normalization policy uses
+`media-fields-v2`. Published no-resize profiles use `media-fields-v1`.
 `no_text` leaves all fields empty. A numeric total line must contain one
 complete unsigned amount after the total label, with an explicit currency
 marker for the amount to resolve. Conflicts, split digits, negative totals,
@@ -271,6 +272,13 @@ and unrecognized formatting leave the amount unresolved, even if a
 different line contains a well-formed total. The read uses a fixed decimal
 context and accepts explicit MYR under the Money Contract, including
 `RM12.34` and `RM 12.34`, while preserving the original evidence excerpt.
+Version `media-fields-v2` also checks independent Chinese total rows headed by
+`合计`, `合計`, `总计`, or `總計` within the verified TSV hierarchy, including
+labels the engine splits into separate words. A different amount, conflicting
+currency markers, or malformed amount on such a row leaves both amount and
+currency unresolved for manual completion. Repeating the same amount without
+a currency marker leaves the explicit currency and evidence from the English
+total eligible for suggestion. The Chinese rows corroborate the English total.
 The legacy parser versions `v1` and `v2` retain their original interpretation.
 
 Other engine layouts and unavailable or failed media references require a
@@ -472,6 +480,10 @@ operation identity before reopening and parsing the media evidence. Two
 independent messages with byte-identical images keep separate OCR identities.
 The returned suggestions include their parser evidence and carry no write
 authority. OCR absence or ambiguity remains eligible for manual completion.
+When reopening a signed OCR registration for archive, draft, payment or review
+readback, use its authenticated `parser_version`. A signed `media-fields-v1`
+registration keeps its original interpretation. A `media-fields-v2` registration
+requires an evidence bundle whose verified normalization policy admits it.
 
 `LedgerReader.receipt_whole_draft_v1` reads those suggestions together with
 authenticated manual replies for that original message. It labels each displayed
