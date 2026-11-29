@@ -1,6 +1,6 @@
 """Ordinary admitted public movement flows over genuine synthetic evidence."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -10,7 +10,7 @@ from finance_core.lifecycle_v2.daily_v1 import (
     DailyMovementServiceV1,
 )
 from tests.daily_account_support_v1 import command, unknown_time
-from tests.test_daily_accounts_lifecycle_v1 import create, setup
+from tests.test_daily_accounts_lifecycle_v1 import change, create, setup
 from tests.test_lifecycle_v2 import live as live
 
 
@@ -783,9 +783,10 @@ def test_exact_source_pending_lookup_survives_owner_reopen(live):
         assert DailyLedgerReaderV1(reopened).collect().expense_by_currency == (("MYR", "9.00"),)
 
 
-def save_accountless_expense(ledger, port, api, draft_fields):
+def save_accountless_expense(ledger, port, api, draft_fields, missing=("account_id",)):
     original = "coffee-without-account"
-    port.add_source(original, "Coffee MYR 9 on November 17")
+    original_money = f"{draft_fields['original_currency']} {draft_fields['original_amount']}"
+    port.add_source(original, f"Coffee {original_money} on November 17")
     source = ledger.capture(original, "capture-coffee-without-account")
     port.remember_movement_source(source, original)
     port.register_movement_instruction(ledger.binding, source.source_id, original)
@@ -799,7 +800,7 @@ def save_accountless_expense(ledger, port, api, draft_fields):
     proposal = api.propose_movement_create(source.source_id, original, 0, "propose-no-account")
     port.remember_movement_proposal(proposal)
     draft = api.pending_for_source(source.source_id)
-    assert draft["values"]["missing_fields"] == ["account_id"]
+    assert draft["values"]["missing_fields"] == list(missing)
     return source, draft_command, draft
 
 
@@ -938,6 +939,233 @@ def test_account_selection_preserves_draft_field_types(live, changed_question):
             source.source_id, reply, 1, "propose-selected-account", reply_evidence_id=reply
         )
     assert api.pending_for_source(source.source_id) == draft
+    assert reader.collect().expense_by_currency == ()
+
+
+def payment_draft(live, *, opening="1000"):
+    ledger, port, daily, api, reader, account = prepare(live, currency="SGD", opening=opening)
+    draft_fields = fields(None, None, original="1000", currency="JPY")
+    del draft_fields["coverage"]
+    source, command, draft = save_accountless_expense(
+        ledger, port, api, draft_fields, ("account_amount", "account_id")
+    )
+    offered = [{"account_ref": asdict(reader.get_account(account).account_ref), "currency": "SGD"}]
+    question = port.register_movement_question(
+        ledger.binding,
+        source.source_id,
+        "expense-payment",
+        "expense_payment",
+        {"draft_fields": draft_fields, "offered_accounts": offered},
+    )
+    return ledger, port, daily, api, reader, account, source, command, draft, question
+
+
+def payment_reply(
+    port, question, command, account, reply, *, raw="1 SGD 9.20", native=False, **changes
+):
+    port.add_source(reply, raw)
+    port.register_movement_reply(
+        question,
+        reply,
+        payment={"selected_choice": 1, "account_amount": "9.20"},
+        native_payment_reply=native,
+    )
+    port.commands[reply] = {
+        **command,
+        "fields": {**command["fields"], "account_id": account, "account_amount": "9.20", **changes},
+    }
+
+
+@pytest.mark.parametrize("opening", [None, "1000"], ids=["no-opening", "opening-coverage"])
+def test_expense_payment_needs_a_separate_complete_confirmation(live, opening):
+    ledger, port, _, api, reader, account, source, command, old, question = payment_draft(
+        live, opening=opening
+    )
+    payment_reply(
+        port, question, command, account, "pay", raw=" 1 SGD 9.2 ", native=opening is None
+    )
+    proposal = api.propose_movement_create(
+        source.source_id, "pay", 1, "pay-1", reply_evidence_id="pay"
+    )
+    assert (
+        api.propose_movement_create(source.source_id, "pay", 1, "pay-1", reply_evidence_id="pay")
+        == proposal
+    )
+    payment_reply(port, question, command, account, "pay-concurrent")
+    with pytest.raises(LifecycleError, match="stale_proposal_version"):
+        api.propose_movement_create(
+            source.source_id,
+            "pay-concurrent",
+            1,
+            "alternative-pay",
+            reply_evidence_id="pay-concurrent",
+        )
+    assert reader.collect().expense_by_currency == ()
+    with pytest.raises(LifecycleError, match="incomplete"):
+        api.prepare_review(old["proposal"]["proposal_id"], old["proposal"]["version"])
+    port.remember_movement_proposal(proposal)
+    if opening is not None:
+        assert api.pending_for_source(source.source_id)["values"]["missing_fields"] == [
+            "opening_coverage"
+        ]
+        with pytest.raises(LifecycleError, match="incomplete"):
+            api.prepare_review(proposal.proposal_id, proposal.version)
+        retained = port.commands["pay"]["fields"]
+        opening_question = port.register_opening_question(
+            ledger.binding,
+            source.source_id,
+            "expense-payment-opening",
+            opening_subject(retained, reader.get_account(account)),
+        )
+        for reply, description in (
+            ("bad-opening", "Changed description"),
+            ("good-opening", "Coffee"),
+        ):
+            port.add_source(reply, "excluded")
+            port.register_opening_reply(opening_question, reply)
+            port.commands[reply] = {
+                **command,
+                "fields": {
+                    **retained,
+                    "description": description,
+                    "coverage": {"answer": "excluded", "span": [0, 8]},
+                },
+            }
+        with pytest.raises(LifecycleError, match="only supply coverage"):
+            api.propose_movement_create(
+                source.source_id, "bad-opening", 2, "bad-opening", reply_evidence_id="bad-opening"
+            )
+        proposal = api.propose_movement_create(
+            source.source_id, "good-opening", 2, "good-opening", reply_evidence_id="good-opening"
+        )
+        assert reader.collect().balances[0].balance_amount == "1000.00"
+
+    card = api.prepare_review(proposal.proposal_id, proposal.version)
+    values = card.material["after_values"]
+    assert (values["original_currency"], values["original_amount"]) == ("JPY", "1000")
+    assert (values["account_currency"], values["account_amount"]) == ("SGD", "9.20")
+    assert values["funds_time"] == unknown_time()
+    assert reader.collect().expense_by_currency == ()
+    with pytest.raises(LifecycleError):
+        api.confirm(card.review_id, "separate-confirm", "before-delivery")
+    api.record_delivery(card.review_id, "payment-card-delivery")
+    earlier_evidence = {"pay", question["delivery_ref"]["evidence_id"]}
+    if opening is not None:
+        earlier_evidence.add("reply-association-pay")
+    for earlier in sorted(earlier_evidence):
+        with pytest.raises(LifecycleError, match="action"):
+            api.confirm(card.review_id, earlier, f"invalid-{earlier}")
+    receipt = api.confirm(card.review_id, "separate-confirm", "confirmed-payment")
+    assert api.confirm(card.review_id, "separate-confirm", "confirmed-payment") == receipt
+    result = reader.collect()
+    assert result.expense_by_currency == (("JPY", "1000"),)
+    assert result.balances[0].recorded_net_change == "-9.20"
+    assert result.balances[0].balance_amount == (None if opening is None else "990.80")
+
+
+def test_expense_payment_rejects_unauthorized_or_stale_answers(live):
+    ledger, port, daily, api, reader, account, source, command, draft, question = payment_draft(
+        live
+    )
+    for reply, raw, changes, error in (
+        ("wrong-choice", "2 SGD 9.20", {}, "authenticated reply"),
+        ("wrong-currency", "1 MYR 9.20", {}, "authenticated reply"),
+        ("not-a-payment", "1 SGD 9.20 confirm", {}, "authenticated reply"),
+        ("wrong-amount", "1 SGD 9.21", {}, "authenticated debit"),
+        ("invalid-precision", "1 SGD 9.201", {}, "Invalid authenticated"),
+        ("change-original", "1 SGD 9.20", {"original_amount": "2000"}, "can only fill"),
+        ("bad-actor", "1 SGD 9.20", {}, "actor/client"),
+        ("wrong-delivery", "1 SGD 9.20", {}, "association mismatch"),
+        ("old-question", "1 SGD 9.20", {}, "association mismatch"),
+        ("stale-account", "1 SGD 9.20", {}, "current offered account"),
+    ):
+        payment_reply(port, question, command, account, reply, raw=raw, **changes)
+        if reply == "bad-actor":
+            port.sources[reply] = replace(port.sources[reply], principal_id="someone-else")
+        if reply == "wrong-delivery":
+            unrelated = port.register_movement_question(
+                ledger.binding,
+                source.source_id,
+                "unrelated",
+                "expense_payment",
+                question["subject"],
+            )
+            port.register_movement_reply(
+                question,
+                reply,
+                payment={"selected_choice": 1, "account_amount": "9.20"},
+                actual_delivery_id=unrelated["delivery_ref"]["evidence_id"],
+            )
+        if reply in {"old-question", "stale-account"}:
+            newer = port.register_movement_question(
+                ledger.binding,
+                source.source_id,
+                "expense-payment",
+                "expense_payment",
+                question["subject"],
+                version=2,
+            )
+            if reply == "old-question":
+                port.register_movement_reply(
+                    question, reply, payment={"selected_choice": 1, "account_amount": "9.20"}
+                )
+            else:
+                change(
+                    port,
+                    daily,
+                    reader.get_account(account),
+                    "account_rename",
+                    {"name": "Renamed"},
+                    "rename-payment-account",
+                )
+                port.register_movement_reply(
+                    newer, reply, payment={"selected_choice": 1, "account_amount": "9.20"}
+                )
+        with pytest.raises(LifecycleError, match=error):
+            api.propose_movement_create(source.source_id, reply, 1, reply, reply_evidence_id=reply)
+        assert api.pending_for_source(source.source_id) == draft
+    assert reader.collect().expense_by_currency == ()
+
+
+def test_expense_payment_admits_only_one_of_two_overlapping_replies(live, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from finance_core.instance_admission import InstanceAdmissionError
+
+    _, port, _, api, reader, account, source, command, _, question = payment_draft(
+        live, opening=None
+    )
+    payment_reply(port, question, command, account, "first")
+    payment_reply(port, question, command, account, "second")
+    entered, release = Event(), Event()
+    original = port.movement_proposal
+
+    def wait_after_version_check(conn, identity, expected):
+        if identity == "first":
+            entered.set()
+            assert release.wait(10), "Second submission did not complete"
+        return original(conn, identity, expected)
+
+    def submit(reply):
+        return api.propose_movement_create(
+            source.source_id, reply, 1, reply, reply_evidence_id=reply
+        )
+
+    monkeypatch.setattr(port, "movement_proposal", wait_after_version_check)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(submit, "first")
+        try:
+            assert entered.wait(10), "First submission did not reach the protected write"
+            with pytest.raises(InstanceAdmissionError, match="Nested/opening"):
+                submit("second")
+        finally:
+            release.set()
+        winning = first.result()
+    assert winning.version == 2
+    with pytest.raises(LifecycleError, match="stale_proposal_version"):
+        submit("second")
+    assert submit("first") == winning
     assert reader.collect().expense_by_currency == ()
 
 

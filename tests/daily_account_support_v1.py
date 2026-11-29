@@ -164,7 +164,10 @@ class DailyPort:
     ):
         from finance_core.lifecycle_v2.daily_v1.movement_contracts import question_target
 
-        if purpose == "account_selection" and set(subject) != {"draft_fields", "offered_accounts"}:
+        if purpose in {"account_selection", "expense_payment"} and set(subject) != {
+            "draft_fields",
+            "offered_accounts",
+        }:
             raise ValueError(
                 "Delivered account question contains only the draft and offered accounts"
             )
@@ -201,12 +204,14 @@ class DailyPort:
         *,
         actual_delivery_id=None,
         selected_account=None,
+        payment=None,
+        native_payment_reply=False,
         correction=None,
     ):
         from finance_core.lifecycle_v2.contracts import canonical
         from finance_core.lifecycle_v2.daily_v1.contracts import instruction_ref
 
-        identity = "reply-association-" + instruction_id
+        identity = instruction_id if native_payment_reply else "reply-association-" + instruction_id
         origin = {
             "format": "synthetic-actual-question-reply-v1",
             "instruction_id": instruction_id,
@@ -224,6 +229,9 @@ class DailyPort:
                 **question,
                 "subject": {**question["subject"], "selected_account": selected_account},
             }
+        if payment is not None:
+            origin["payment"] = payment
+            question = {**question, "subject": {**question["subject"], **payment}}
         if correction is not None:
             origin["correction"] = correction
         self.movement_link_origins[identity] = origin
@@ -237,6 +245,8 @@ class DailyPort:
             "association_ref": {"evidence_id": identity, "sha256": digest(origin)},
             "question": question,
         }
+        if payment is not None:
+            material["format"] = "finance-daily-expense-payment-link-v1"
         if correction is not None:
             material["format"] = "finance-daily-movement-instruction-link-v2"
             material["correction"] = correction
@@ -271,6 +281,11 @@ class DailyPort:
                             **retained["subject"],
                             "selected_account": original["selected_account"],
                         },
+                    }
+                if "payment" in original:
+                    retained = {
+                        **retained,
+                        "subject": {**retained["subject"], **original["payment"]},
                     }
                 delivered = self.movement_delivered_questions[original["delivery_evidence_id"]]
                 if (

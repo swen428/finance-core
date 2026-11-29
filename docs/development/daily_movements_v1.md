@@ -139,6 +139,32 @@ The canonical link JSON has exactly `format` (the
   expense remains pending. A separate complete card and confirmation are
   required for posting.
 
+A pending `movement_create` expense missing both `account_id` and
+`account_amount` may use `finance-daily-expense-payment-link-v1` with
+`question_reply` and purpose `expense_payment`. Its subject contains
+`draft_fields`, `offered_accounts`, `selected_choice`, and `account_amount`.
+The adapter preserves the delivered question with the draft and its ordered
+list of one to twelve distinct `{account_ref, currency}` entries. The
+separate authenticated reply supplies a one-based choice and a positive
+decimal debit. One authenticated transport record may establish both the
+reply and its association with the delivered question. Core reads the
+entire original reply after trimming outer
+whitespace. For example, `1 SGD 9.20` selects the first account and supplies
+the actual debit in that account's currency. Core validates the money with
+the selected currency's minor-unit rules, checks the chosen account definition
+against the current inventory, and checks both filled fields against the
+retained draft and reply. The original expense amount and currency, business
+date, description, category and funds time stay attached to that draft.
+
+An unknown funds time continues through the standard opening-balance
+judgment. If coverage needs a second question, the `opening_coverage` reply
+must give one complete coverage choice for the same payment and selected
+account definition. The original and actual money, funds time and other
+draft fields are carried forward exactly. Only a separate confirmation of
+the complete new card creates a fact. Audit revalidates the original
+delivery, reply, and predecessor proposal, and prevents their reuse as the
+confirmation.
+
 A pending `movement_correct` proposal missing only `opening_coverage` may use
 `finance-daily-movement-instruction-link-v2` inside the existing verified
 link envelope. This version requires `question_reply` and the exact pending

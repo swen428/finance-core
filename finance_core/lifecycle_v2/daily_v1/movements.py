@@ -46,6 +46,8 @@ from .contracts import (
 from .movement_contracts import (
     COMMANDS,
     CORRECTION_OPENING_LINK,
+    EXPENSE_PAYMENT_LINK,
+    EXPENSE_PAYMENT_MISSING,
     INCOMPLETE_FORMAT,
     OBSERVATION_FORMAT,
     REVIEW_FORMAT,
@@ -167,11 +169,17 @@ def _instruction_link(service, conn, instruction, target, previous, *, current=F
         and "correction" not in link
     ):
         raise LifecycleError("Correction opening reply requires the original correction evidence")
-    if question is not None and question["purpose"] == "account_selection":
+    if question is not None and question["purpose"] in {"account_selection", "expense_payment"}:
         prior = strict_json(previous["values_json"])
+        missing = (
+            list(EXPENSE_PAYMENT_MISSING)
+            if link["format"] == EXPENSE_PAYMENT_LINK
+            else ["account_id"]
+        )
         if (
             prior.get("format") != INCOMPLETE_FORMAT
-            or prior.get("missing_fields") != ["account_id"]
+            or prior.get("missing_fields") != missing
+            or prior["command"]["command_kind"] != "movement_create"
             or prior["command"]["reason_span"] is not None
             or canonical(prior["command"]["fields"])
             != canonical(question["subject"]["draft_fields"])
@@ -281,6 +289,51 @@ def _actual_expected(service, conn, expected, *, proposal_version, proposal_seq,
     return expected
 
 
+def _previous_payment(conn, expected, *, _rows=None):
+    if expected.command_kind != "movement_create" or expected.expected_proposal_version < 2:
+        return None
+    proposal_id = expected.current_proposal_id
+    prior = (
+        _rows.one(conn, "proposal", proposal_id)
+        if _rows is not None
+        else _row(conn, "l2_proposals", "proposal_id", proposal_id)
+    )
+    if prior is None:
+        raise LifecycleError("Movement supplement lacks its predecessor proposal")
+    sealed = strict_json(prior["observation_json"])
+    if sealed.get("format") != OBSERVATION_FORMAT:
+        return None
+    link = strict_json(sealed["expected"]["instruction_link"]["link_json"])
+    if link["format"] != EXPENSE_PAYMENT_LINK:
+        return None
+    return link, strict_json(prior["values_json"])
+
+
+def _compile_movement_proposal(conn, command, expected, *, _rows=None):
+    previous = _previous_payment(conn, expected, _rows=_rows)
+    opening = previous is not None and previous[1].get("missing_fields") == ["opening_coverage"]
+    if opening:
+        question = strict_json(expected.instruction_link["link_json"])["question"]
+        payment = previous[0]["question"]["subject"]
+        selected = payment["offered_accounts"][payment["selected_choice"] - 1]
+        if (
+            question is None
+            or question["purpose"] != "opening_coverage"
+            or command["reason_span"] is not None
+            or canonical(without_coverage(command["fields"]))
+            != canonical(without_coverage(previous[1]["command"]["fields"]))
+        ):
+            raise LifecycleError("Expense payment opening reply can only supply coverage")
+        if question["subject"]["account_ref"] != selected["account_ref"]:
+            raise LifecycleError("Opening reply differs from the offered payment account version")
+    values = compile_proposal(command, expected, payment_opening=opening)
+    if opening and values["format"] == INCOMPLETE_FORMAT:
+        raise LifecycleError(
+            "Expense payment requires the current complete opening coverage answer"
+        )
+    return values
+
+
 def verify_proposal(service, conn, proposal, *, _rows=None):
     from .. import receipt_posting_v1 as receipt_posting
 
@@ -333,7 +386,9 @@ def verify_proposal(service, conn, proposal, *, _rows=None):
         or asdict(actual) != sealed["observation"]
     ):
         raise LifecycleError("Daily authenticated proposal differs")
-    values = compile_proposal(decode_command(actual.raw_proposal), expected)
+    values = _compile_movement_proposal(
+        conn, decode_command(actual.raw_proposal), expected, _rows=_rows
+    )
     material = [
         proposal["source_id"],
         proposal["version"],
@@ -353,8 +408,8 @@ def verify_proposal(service, conn, proposal, *, _rows=None):
     return expected
 
 
-def reuses_target_selection_evidence(service, conn, expected, action_evidence_id, *, _rows=None):
-    """Keep the original target-selection messages distinct from a later confirmation."""
+def reuses_supplement_evidence(service, conn, expected, action_evidence_id, *, _rows=None):
+    """Keep clarification evidence distinct from a later confirmation."""
     from .. import receipt_posting_v1 as receipt_posting
 
     if type(expected) is receipt_posting._ReceiptExpectedMovementV1:
@@ -378,6 +433,20 @@ def reuses_target_selection_evidence(service, conn, expected, action_evidence_id
 
         original = verify_original_proposal(service, conn, prior, _rows=_rows)
         link = strict_json(original.instruction_link["link_json"])
+    previous_payment = _previous_payment(conn, expected, _rows=_rows)
+    if link["format"] == EXPENSE_PAYMENT_LINK or previous_payment is not None:
+        links = (link,) if previous_payment is None else (link, previous_payment[0])
+        for clarification in links:
+            references = [
+                clarification["target"]["source_instruction_ref"],
+                clarification["target"]["instruction_ref"],
+                clarification["association_ref"],
+            ]
+            if clarification["question"] is not None:
+                references.append(clarification["question"]["delivery_ref"])
+            if any(action_evidence_id == ref["evidence_id"] for ref in references):
+                return True
+        return False
     return link["format"] == TARGET_SELECTION_LINK and action_evidence_id in {
         link["target"]["instruction_ref"]["evidence_id"],
         link["association_ref"]["evidence_id"],
@@ -800,7 +869,9 @@ class DailyMovementServiceV1:
             or observation.request_sha256 != digest(asdict(expected))
         ):
             raise LifecycleError("Daily proposal evidence/request mismatch")
-        values = compile_proposal(decode_command(observation.raw_proposal), expected)
+        values = _compile_movement_proposal(
+            conn, decode_command(observation.raw_proposal), expected
+        )
         _require_current(conn, expected)
         version = expected.expected_proposal_version + 1
         proposal_id = _id("daily-proposal")
@@ -1098,7 +1169,7 @@ class DailyMovementServiceV1:
                             values["instruction_ref"]["evidence_id"],
                         }
                     )
-                    or reuses_target_selection_evidence(service, conn, expected, action_evidence_id)
+                    or reuses_supplement_evidence(service, conn, expected, action_evidence_id)
                     or action.review_id != review_id
                     or action.review_sha256 != row["review_sha256"]
                     or action.delivery_evidence_id != delivery["evidence_id"]

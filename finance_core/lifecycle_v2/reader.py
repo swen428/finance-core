@@ -722,7 +722,7 @@ def _verify_record(service, conn, record_id, *, _rows=None):
     from . import receipt_posting_v1 as receipt_posting
     from .contracts import ExpectedAction
     from .daily_v1.movement_contracts import CORRECTION_OPENING_BASIS
-    from .daily_v1.movements import reuses_target_selection_evidence
+    from .daily_v1.movements import reuses_supplement_evidence
     from .daily_v1.refund_inventory_v1 import require_refund_compatible_expense_change
 
     audit_record_inventory(conn, record_id, _rows=_rows)
@@ -874,10 +874,10 @@ def _verify_record(service, conn, record_id, *, _rows=None):
             in {values["instruction_ref"]["evidence_id"], expected.instruction["evidence_id"]}
         ):
             raise LifecycleError("Correction opening evidence cannot be its confirmation")
-        if values.get("format") == "finance-daily-movement-v1" and reuses_target_selection_evidence(
+        if values.get("format") == "finance-daily-movement-v1" and reuses_supplement_evidence(
             fact_service, conn, expected, action.evidence_id, _rows=_rows
         ):
-            raise LifecycleError("Target selection evidence cannot be its confirmation")
+            raise LifecycleError("Clarification evidence cannot be its confirmation")
         if values.get("format") == "finance-daily-transfer-v1":
             from .daily_v1.transfer_drafts_v1 import verify_confirmed_transfer
 
