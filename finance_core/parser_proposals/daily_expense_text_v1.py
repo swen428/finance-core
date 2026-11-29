@@ -200,8 +200,12 @@ def validated_daily_expense_v1(raw_response: str, projection: dict) -> dict | No
                 for i in range(segment["start"], segment["end"])
             }
             if span is None:
-                # An inferred local date relates to the statement, without a date in the text.
-                if not any(raw[i].isalnum() for i in indices):
+                # A default date comes from the authenticated clock. Its coverage
+                # must also identify an actual field of this particular expense.
+                if not any(
+                    evidence is not None and all(i in indices for i in range(*evidence))
+                    for evidence in source_spans.values()
+                ):
                     return None
             elif not all(i in indices for i in range(*span)):
                 return None

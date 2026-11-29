@@ -124,6 +124,19 @@ def test_coverage_cannot_attach_the_four_operations_only_to_punctuation():
     assert validated_daily_expense_v1(json.dumps(response), projection) is None
 
 
+@pytest.mark.parametrize(("end", "valid"), [(1, False), (2, False), (3, True)])
+def test_default_day_coverage_identifies_an_expense_field(end, valid):
+    text = "我午餐花了12.50新币"
+    projection, response = observation(text, "", "12.50")
+    whole = response["coverage"][0]
+    response["coverage"] = [
+        {**whole, "end": end, "operation_ids": ["transaction_date", "description"]},
+        {**whole, "start": end, "operation_ids": ["description", "amount", "currency"]},
+    ]
+    proposal = validated_daily_expense_v1(json.dumps(response), projection)
+    assert (proposal is not None) is valid
+
+
 def test_unencodable_or_unreadable_model_response_has_no_proposal(monkeypatch):
     text = "今天午餐花了12.50新币"
     projection, _ = observation(text, "今天", "12.50")
