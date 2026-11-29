@@ -137,6 +137,7 @@ def _bilingual_ocr_result(
     limits,
     deadline,
     english_amount="12.60",
+    english_currency="SGD",
     chinese_lines=(("合计", "12.50"),),
     transaction_date="2026-11-29",
 ):
@@ -145,7 +146,7 @@ def _bilingual_ocr_result(
     lines = (
         (0, 0, ("EXAMPLE", "CAFE")),
         (0, 1, (transaction_date,)),
-        (0, 2, ("TOTAL", "SGD", english_amount)),
+        (0, 2, ("TOTAL", english_currency, english_amount)),
         (0, 3, ("示例", "咖啡", "收据")),
         *((1, line, words) for line, words in enumerate(chinese_lines)),
     )
@@ -774,22 +775,34 @@ def test_read_total_fields_from_verified_local_receipt(seam, monkeypatch, sample
 
 
 @pytest.mark.parametrize(
-    ("english_amount", "chinese_lines", "expected_flag"),
+    ("english_total", "chinese_lines", "expected_flag"),
     [
-        ("12.60", (("合计", "12.50"),), "conflicting_total_candidates"),
-        ("12.50", (("合计", "12.50"),), None),
-        ("12.50", (("總", "計", "：", "12.5"),), None),
-        ("12.50", (("合計：SGD", "12.50"),), None),
-        ("12.50", (("合計", "USD", "12.50"),), "conflicting_total_candidates"),
-        ("12.50", (("总计", "12", ".50"),), "total_amount_invalid"),
+        ("SGD 12.60", (("合计", "12.50"),), "conflicting_total_candidates"),
+        ("SGD 12.50", (("合计", "12.50"),), None),
+        ("SGD 12.50", (("總", "計", "：", "12.5"),), None),
+        ("SGD 12.50", (("合計：SGD", "12.50"),), None),
+        ("SGD 12.50", (("合計", "USD", "12.50"),), "conflicting_total_candidates"),
+        ("SGD 12.60", (("合计：新币", "12.50"),), "total_amount_invalid"),
+        ("SGD 12.60", (("合計:新幣12.50",),), "total_amount_invalid"),
+        ("SGD 12.50", (("合", "計", "新", "幣", "12.5"),), "total_amount_invalid"),
+        ("SGD 12.60", (("合计：Ｓ＄12.50",),), "total_amount_invalid"),
+        ("CNY 12.60", (("合计：￥12.50",),), "total_amount_invalid"),
+        ("CNY 12.60", (("总计", "¥", "12.50"),), "total_amount_invalid"),
+        ("CNY 12.50", (("合计", "￥", "12.50"),), "total_amount_invalid"),
+        ("SGD 12.50", (("合计", "₹12.50"),), "total_amount_invalid"),
+        ("SGD 12.50", (("总计", "12", ".50"),), "total_amount_invalid"),
         (
-            "12.50",
+            "SGD 12.50",
             (
                 ("小计", "8.00"),
                 ("稅費合計", "3.10"),
                 ("折扣合計", "1.00"),
                 ("合计：稅費", "1.60"),
+                ("合计：新币优惠", "1.60"),
                 ("合計 TAX", "1.60"),
+                ("合計", "12", "件"),
+                ("合計", "50", "积分"),
+                ("总计：100％",),
                 ("合计",),
                 ("12.60",),
             ),
@@ -798,14 +811,19 @@ def test_read_total_fields_from_verified_local_receipt(seam, monkeypatch, sample
     ],
 )
 def test_bilingual_totals_from_verified_tsv_rows(
-    seam, monkeypatch, english_amount, chinese_lines, expected_flag
+    seam, monkeypatch, english_total, chinese_lines, expected_flag
 ):
     processor, engine, request, _, evidence, raw, worker_calls = seam
+    english_currency, english_amount = english_total.split()
     monkeypatch.setattr(
         engine,
         "extract",
         lambda *args, **kwargs: _bilingual_ocr_result(
-            *args, **kwargs, english_amount=english_amount, chinese_lines=chinese_lines
+            *args,
+            **kwargs,
+            english_amount=english_amount,
+            english_currency=english_currency,
+            chinese_lines=chinese_lines,
         ),
     )
     reference = processor.process(**request).reference
@@ -817,7 +835,7 @@ def test_bilingual_totals_from_verified_tsv_rows(
     if expected_flag is None:
         assert current.fields.ambiguity_flags == ()
         assert current.fields.amount.value == english_amount
-        assert current.fields.currency.value == "SGD"
+        assert current.fields.currency.value == english_currency
         assert current.fields.amount.block_sequence_indexes == (3, 4, 5)
     else:
         assert current.fields.ambiguity_flags == (expected_flag,)
@@ -836,7 +854,7 @@ def test_bilingual_totals_from_verified_tsv_rows(
     )
     assert historical.parser_version == media.PARSER_VERSION_MEDIA_FIELDS_V1
     assert historical.fields.amount.value == english_amount
-    assert historical.fields.currency.value == "SGD"
+    assert historical.fields.currency.value == english_currency
     assert historical.fields.ambiguity_flags == ()
     assert len(worker_calls) == 1
 
