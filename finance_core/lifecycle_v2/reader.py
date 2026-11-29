@@ -722,7 +722,10 @@ def _verify_record(service, conn, record_id, *, _rows=None):
     from . import receipt_posting_v1 as receipt_posting
     from .contracts import ExpectedAction
     from .daily_v1.movement_contracts import CORRECTION_OPENING_BASIS, _receipt_change_source_ref
-    from .daily_v1.movements import reuses_target_selection_evidence
+    from .daily_v1.movements import (
+        _reuses_receipt_change_evidence,
+        reuses_target_selection_evidence,
+    )
     from .daily_v1.refund_inventory_v1 import require_refund_compatible_expense_change
 
     audit_record_inventory(conn, record_id, _rows=_rows)
@@ -878,12 +881,16 @@ def _verify_record(service, conn, record_id, *, _rows=None):
             in {values["instruction_ref"]["evidence_id"], expected.instruction["evidence_id"]}
         ):
             raise LifecycleError("Correction opening evidence cannot be its confirmation")
-        if receipt_change_ref is not None and action.evidence_id in {
-            receipt_change_ref["evidence_id"],
-            expected.instruction["evidence_id"],
-            values["instruction_ref"]["evidence_id"],
-        }:
-            raise LifecycleError("Receipt and change instruction cannot be their own confirmation")
+        if _reuses_receipt_change_evidence(
+            fact_service,
+            conn,
+            expected,
+            values,
+            action.evidence_id,
+            delivery_id=delivery["evidence_id"],
+            _rows=_rows,
+        ):
+            raise LifecycleError("Receipt change requires separate confirmation evidence")
         if values.get("format") == "finance-daily-movement-v1" and reuses_target_selection_evidence(
             fact_service, conn, expected, action.evidence_id, _rows=_rows
         ):

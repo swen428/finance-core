@@ -267,6 +267,18 @@ def _instruction_link(service, conn, instruction, target, previous, *, current=F
     return value
 
 
+def _reuses_receipt_review_evidence(conn, record_id, version, evidence_id):
+    return (
+        conn.execute(
+            "SELECT 1 FROM l2_decisions d LEFT JOIN l2_deliveries dl ON dl.review_id=d.review_id "
+            "WHERE d.record_id=? AND d.version<=? "
+            "AND (d.action_evidence_id=? OR dl.evidence_id=?) LIMIT 1",
+            (record_id, version, evidence_id, evidence_id),
+        ).fetchone()
+        is not None
+    )
+
+
 def _actual_expected(service, conn, expected, *, proposal_version, proposal_seq, _rows=None):
     expected = decode_expected(asdict(expected))
     source, receipt_ref, original_action = _movement_source(
@@ -287,7 +299,12 @@ def _actual_expected(service, conn, expected, *, proposal_version, proposal_seq,
             raise LifecycleError("Receipt change requires a fresh text reply")
         instruction = _source_instruction(source)
     else:
-        if expected.reply_evidence_id in {source["evidence_id"], original_action}:
+        if expected.reply_evidence_id in {source["evidence_id"], original_action} or (
+            receipt_ref is not None
+            and _reuses_receipt_review_evidence(
+                conn, expected.record_id, expected.expected_version, expected.reply_evidence_id
+            )
+        ):
             raise LifecycleError("Exact fresh movement reply required")
         actual = service.port.source(conn, expected.reply_evidence_id)
         if type(actual) is not VerifiedSource or actual.evidence_id != expected.reply_evidence_id:
@@ -493,6 +510,28 @@ def reuses_target_selection_evidence(service, conn, expected, action_evidence_id
     }
 
 
+def _reuses_receipt_change_evidence(
+    service, conn, expected, values, evidence_id, *, delivery_id=None, _rows=None
+):
+    receipt_ref = _receipt_change_source_ref(expected)
+    return receipt_ref is not None and (
+        evidence_id
+        in {
+            receipt_ref["evidence_id"],
+            expected.instruction["evidence_id"],
+            values["instruction_ref"]["evidence_id"],
+            delivery_id,
+        }
+        or _reuses_receipt_review_evidence(
+            conn, expected.record_id, expected.expected_version, evidence_id
+        )
+        or (
+            delivery_id is None
+            and reuses_target_selection_evidence(service, conn, expected, evidence_id, _rows=_rows)
+        )
+    )
+
+
 def verify_review(service, conn, review, *, _rows=None):
     from .. import receipt_posting_v1 as receipt_posting
 
@@ -607,6 +646,10 @@ def verify_review(service, conn, review, *, _rows=None):
         ).fetchone()
     )
     if delivery:
+        if _reuses_receipt_change_evidence(
+            service, conn, expected, values, delivery["evidence_id"], _rows=_rows
+        ):
+            raise LifecycleError("Receipt change requires separate delivery evidence")
         _require_prefix(
             conn, expected, proposal, "delivery", review_id=review["review_id"], _rows=_rows
         )
@@ -773,7 +816,10 @@ class DailyMovementServiceV1:
         if reply is None:
             instruction = _source_instruction(source)
         else:
-            if reply in {source["evidence_id"], original_action}:
+            if reply in {source["evidence_id"], original_action} or (
+                receipt_ref is not None
+                and _reuses_receipt_review_evidence(conn, record_id, ref.version, reply)
+            ):
                 raise LifecycleError("Exact fresh reply required")
             actual = service.port.source(conn, reply)
             if type(actual) is not VerifiedSource or actual.evidence_id != reply:
@@ -1110,6 +1156,11 @@ class DailyMovementServiceV1:
             row = _row(conn, "l2_reviews", "review_id", review_id)
             expected, retained_delivery = verify_review(service, conn, row)
             receipt = type(expected) is receipt_posting._ReceiptExpectedMovementV1
+            values = strict_json(row["values_json"])
+            if _reuses_receipt_change_evidence(
+                service, conn, expected, values, delivery_evidence_id
+            ):
+                raise LifecycleError("Receipt change requires separate delivery evidence")
             if retained_delivery is None and not receipt:
                 _current_movement_source_key(service, conn, expected, allow_archived=True)
             fingerprint = _fingerprint(conn)
@@ -1143,7 +1194,6 @@ class DailyMovementServiceV1:
                     receipt_posting.require_current_receipt(service, conn, expected)
                 proposal = _row(conn, "l2_proposals", "proposal_id", row["proposal_id"])
                 _require_current(conn, expected, proposal=proposal)
-                values = strict_json(row["values_json"])
                 require_accounts(conn, expected, values)
                 _require_refund_compatible_review(conn, expected, values)
                 conn.execute(
@@ -1200,7 +1250,6 @@ class DailyMovementServiceV1:
                     )
                 )
                 service._actor(action)
-                receipt_source_ref = _receipt_change_source_ref(expected)
                 if (
                     action.evidence_id != action_evidence_id
                     or (
@@ -1211,9 +1260,13 @@ class DailyMovementServiceV1:
                             values["instruction_ref"]["evidence_id"],
                         }
                     )
-                    or (
-                        receipt_source_ref is not None
-                        and action_evidence_id == receipt_source_ref["evidence_id"]
+                    or _reuses_receipt_change_evidence(
+                        service,
+                        conn,
+                        expected,
+                        values,
+                        action_evidence_id,
+                        delivery_id=delivery["evidence_id"],
                     )
                     or reuses_target_selection_evidence(service, conn, expected, action_evidence_id)
                     or action.review_id != review_id

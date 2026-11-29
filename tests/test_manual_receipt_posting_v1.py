@@ -504,7 +504,7 @@ def _register_receipt_change(ledger, port, target, identity, kind, *, generation
 
     reason = "corrected total" if kind == "movement_correct" else "duplicate receipt"
     raw = "excluded; " + reason
-    source = replace(port.add_source(identity, raw), source_timestamp=NOW + 11)
+    source = replace(port.add_source(identity, raw), source_timestamp=ledger._now())
     port.sources[identity] = source
     source_ref = receipt_movement_source_ref_v1(
         port.receipt, ledger.binding.generation if generation is None else generation
@@ -590,10 +590,15 @@ def test_receipt_correction_then_void_retain_original_and_post_once(posted_recei
     assert card.material["reason_ref"]["quote"] == "corrected total"
     assert card.material["instruction_ref"]["evidence_id"] == "correction"
     assert reader.collect().balances[0].balance_amount == "92.50"
+    for used in ("correction", original_source.evidence_id, original_action.evidence_id):
+        with pytest.raises(LifecycleError, match="Receipt change requires separate delivery"):
+            service.record_delivery(card.review_id, used)
     service.record_delivery(card.review_id, "correction-delivery")
-    for used in ("correction", original_source.evidence_id):
+    before_invalid = reader.collect()
+    for used in ("correction", original_source.evidence_id, "correction-delivery"):
         with pytest.raises(LifecycleError, match="Daily action or callback state mismatch"):
             service.confirm(card.review_id, used, "invalid-confirmation")
+    assert reader.collect() == before_invalid
     corrected = service.confirm(card.review_id, "correction-confirmation", "confirm-correction")
     assert corrected.receipt.version == 2
     assert (
@@ -614,6 +619,12 @@ def test_receipt_correction_then_void_retain_original_and_post_once(posted_recei
         service.expected_movement_change(
             record_id, current.fact_ref, "correction", "movement_correct"
         )
+    ledger.clock = lambda: NOW + 21
+    for used in (original_action.evidence_id, "correction-confirmation", "correction-delivery"):
+        _register_receipt_change(ledger, port, current, used, "movement_void")
+        with pytest.raises(LifecycleError, match="Exact fresh reply required"):
+            service.expected_movement_change(record_id, current.fact_ref, used, "movement_void")
+    assert reader.collect().balances[0].balance_amount == "91.00"
     _register_receipt_change(ledger, port, current, "void", "movement_void")
     void = _propose_receipt_change(service, port, current, "void", "movement_void")
     void_card = service.prepare_review(void.proposal_id, void.version)

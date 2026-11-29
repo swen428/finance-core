@@ -114,9 +114,11 @@ hash. `original_sha256` identifies the received media. The reference belongs in
 `source_instruction_ref`; the actual correction or VOID instruction and reason
 use the existing text reference. Core independently authenticates the capture
 and the original posted receipt before accepting the current target fact. A
-separate review delivery and new human confirmation govern the change. Subsequent
-changes link to the current fact version and preserve the original receipt,
-decisions and economic identity. A receipt correction retains the expense kind.
+separate review delivery and new human confirmation govern the change. The
+original receipt, fresh instruction, delivery and confirmation use distinct
+evidence. A change cannot reuse a prior version's delivery or confirmation.
+Subsequent changes link to the current fact version and preserve the original
+receipt, decisions and economic identity. A receipt correction retains the expense kind.
 Complete history containing this reference requires a Core version that supports
 the reference.
 
