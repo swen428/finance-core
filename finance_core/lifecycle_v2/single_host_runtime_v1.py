@@ -21,7 +21,7 @@ from finance_core.instance_admission.authority import (
     _verify_record_database,
 )
 
-from .contracts import LifecycleError, RuntimeBinding
+from .contracts import _ORDINARY_HELD_READ_PREFIX, LifecycleError, RuntimeBinding
 
 
 @dataclass(frozen=True)
@@ -123,6 +123,13 @@ def admit_single_host_runtime_v1(
     with _control(config) as control:
         state = _state(config)
         record = _record(config, state)
+        if any(
+            entry["action"] == "restore_prepare"
+            and entry["binding"] == config.binding_sha256
+            and entry["operation_id"].startswith(_ORDINARY_HELD_READ_PREFIX)
+            for entry in state["history"]
+        ):
+            raise LifecycleError("Ordinary archive preparation is read-only")
         entries = _runtime_entries(state, config)
         if entries:
             entry = entries[0]
