@@ -113,12 +113,12 @@ def question_target(target):
     return {key: value for key, value in target.items() if key != "instruction_ref"}
 
 
-def coverage_subject(values, account):
+def coverage_subject(values, account, *, payment_opening=False):
     opening = account["opening"]
     return {
         "account_ref": asdict(account_ref(account)),
         "opening_ref": asdict(opening_ref(account))
-        if opening and opening["status"] == "ACTIVE"
+        if opening and (opening["status"] == "ACTIVE" or payment_opening)
         else None,
         **{
             key: values[key]
@@ -238,10 +238,19 @@ def _validate_expense_payment(question, target, association):
         raise LifecycleError("Invalid expense payment currency or debit amount") from exc
 
 
+def expense_payment_terms(subject):
+    selected = subject["offered_accounts"][subject["selected_choice"] - 1]
+    return selected, {
+        **subject["draft_fields"],
+        "account_id": selected["account_ref"]["account_id"],
+        "account_amount": subject["account_amount"],
+    }
+
+
 def _expense_payment_fields(command, expected, subject):
     choice = subject["selected_choice"]
-    selected = subject["offered_accounts"][choice - 1]
-    amount = subject["account_amount"]
+    selected, fields = expense_payment_terms(subject)
+    amount = fields["account_amount"]
     reply = _PAYMENT_REPLY.fullmatch(expected.instruction["raw_input"].strip())
     if reply is None or reply.group(1, 2) != (str(choice), selected["currency"]):
         raise LifecycleError("Expense payment differs from the authenticated reply")
@@ -252,17 +261,7 @@ def _expense_payment_fields(command, expected, subject):
             raise LifecycleError("Expense payment differs from the authenticated debit amount")
     except MoneyValidationError as exc:
         raise LifecycleError("Invalid authenticated expense debit amount") from exc
-    if (
-        canonical(command["fields"])
-        != canonical(
-            {
-                **subject["draft_fields"],
-                "account_id": selected["account_ref"]["account_id"],
-                "account_amount": amount,
-            }
-        )
-        or command["reason_span"] is not None
-    ):
+    if canonical(command["fields"]) != canonical(fields) or command["reason_span"] is not None:
         raise LifecycleError("Expense payment can only fill the chosen account and actual debit")
     return selected
 
@@ -593,7 +592,16 @@ def _later(funds, boundary):
     return False
 
 
-def _coverage(command, expected, values, account, question, *, require_whole_choice=False):
+def _coverage(
+    command,
+    expected,
+    values,
+    account,
+    question,
+    *,
+    require_whole_choice=False,
+    payment_opening=False,
+):
     opening = account["opening"]
     active = opening is not None and opening["status"] == "ACTIVE"
     supplied = command["fields"].get("coverage")
@@ -622,9 +630,16 @@ def _coverage(command, expected, values, account, question, *, require_whole_cho
     if (
         question is not None
         and not account_question
-        and question["subject"] != coverage_subject(values, account)
+        and question["subject"]
+        != coverage_subject(values, account, payment_opening=payment_opening)
     ):
         return None
+    if payment_opening and whole_choice != answer:
+        raise LifecycleError("Linked opening reply requires a complete coverage choice")
+    if payment_opening and not active and answer != "excluded":
+        raise LifecycleError(
+            "Expense payment opening reply must be excluded with no active opening"
+        )
     reason = None
     if supplied and answer != "unknown":
         if require_whole_choice and whole_choice != answer:
@@ -849,7 +864,8 @@ def compile_proposal(command, expected, *, payment_opening=False):
         values,
         account,
         question,
-        require_whole_choice=correction is not None or payment_opening,
+        require_whole_choice=correction is not None,
+        payment_opening=payment_opening,
     )
     if correction is not None:
         if coverage is None or coverage["basis"] != "authenticated_reply":
