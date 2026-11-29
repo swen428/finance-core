@@ -289,11 +289,15 @@ def _proposal_version(conn, source_id, version, *, _rows=None):
     ).fetchone()
 
 
-def _require_initial_payment_draft(previous, fields, missing):
+def _require_initial_payment_draft(previous, fields, missing, *, allow_other_missing=False):
     prior = strict_json(previous["values_json"])
+    prior_missing = prior.get("missing_fields")
+    matches_missing = prior_missing == missing
+    if allow_other_missing and type(prior_missing) is list:
+        matches_missing = all(field in prior_missing for field in missing)
     if (
         prior.get("format") != INCOMPLETE_FORMAT
-        or prior.get("missing_fields") != missing
+        or not matches_missing
         or prior["command"]["command_kind"] != "movement_create"
         or prior["command"]["reason_span"] is not None
         or canonical(prior["command"]["fields"]) != canonical(fields)
@@ -512,7 +516,9 @@ def _compile_movement_proposal(conn, command, expected, *, _rows=None):
         draft = question["subject"]["draft_fields"]
         if authority is None or authority.account_json is None:
             previous = _proposal_version(conn, expected.source_id, version, _rows=_rows)
-            _require_initial_payment_draft(previous, draft, list(EXPENSE_PAYMENT_MISSING))
+            _require_initial_payment_draft(
+                previous, draft, list(EXPENSE_PAYMENT_MISSING), allow_other_missing=True
+            )
         else:
             selected = strict_json(authority.account_json)
             if _payment_account_current(expected.accounts, selected):

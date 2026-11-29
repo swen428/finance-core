@@ -786,7 +786,8 @@ def test_exact_source_pending_lookup_survives_owner_reopen(live):
 def save_accountless_expense(ledger, port, api, draft_fields, missing=("account_id",)):
     original = "coffee-without-account"
     original_money = f"{draft_fields['original_currency']} {draft_fields['original_amount']}"
-    port.add_source(original, f"Coffee {original_money} on November 17")
+    date_text = " on November 17" if draft_fields.get("business_date") is not None else ""
+    port.add_source(original, f"Coffee {original_money}{date_text}")
     source = ledger.capture(original, "capture-coffee-without-account")
     port.remember_movement_source(source, original)
     port.register_movement_instruction(ledger.binding, source.source_id, original)
@@ -942,13 +943,15 @@ def test_account_selection_preserves_draft_field_types(live, changed_question):
     assert reader.collect().expense_by_currency == ()
 
 
-def payment_draft(live, *, opening="1000"):
+def payment_draft(live, *, opening="1000", missing_date=False):
     ledger, port, daily, api, reader, account = prepare(live, currency="SGD", opening=opening)
     draft_fields = fields(None, None, original="1000", currency="JPY")
     del draft_fields["coverage"]
-    source, command, draft = save_accountless_expense(
-        ledger, port, api, draft_fields, ("account_amount", "account_id")
-    )
+    missing = ("account_amount", "account_id")
+    if missing_date:
+        del draft_fields["business_date"]
+        missing += ("business_date",)
+    source, command, draft = save_accountless_expense(ledger, port, api, draft_fields, missing)
     offered = [{"account_ref": asdict(reader.get_account(account).account_ref), "currency": "SGD"}]
     question = port.register_movement_question(
         ledger.binding,
@@ -1061,6 +1064,35 @@ def test_expense_payment_needs_a_separate_complete_confirmation(live, opening):
     assert result.expense_by_currency == (("JPY", "1000"),)
     assert result.balances[0].recorded_net_change == "-9.20"
     assert result.balances[0].balance_amount == (None if opening is None else "990.80")
+
+
+def test_initial_expense_payment_remains_pending_when_business_date_is_missing(live):
+    _, port, _, api, reader, account, source, draft, _, question = payment_draft(
+        live, missing_date=True
+    )
+    payment_reply(port, question, draft, account, "pay")
+    proposal = api.propose_movement_create(
+        source.source_id, "pay", 1, "initial-payment", reply_evidence_id="pay"
+    )
+    pending = api.pending_for_source(source.source_id)
+    assert pending["proposal"]["version"] == proposal.version == 2
+    assert pending["values"]["missing_fields"] == ["business_date"]
+    assert pending["values"]["command"]["fields"] == {
+        **draft["fields"],
+        "account_id": account,
+        "account_amount": "9.20",
+    }
+    assert (
+        api.propose_movement_create(
+            source.source_id, "pay", 1, "initial-payment", reply_evidence_id="pay"
+        )
+        == proposal
+    )
+    with pytest.raises(LifecycleError, match="incomplete"):
+        api.prepare_review(proposal.proposal_id, proposal.version)
+    result = reader.collect()
+    assert result.expense_by_currency == ()
+    assert result.balances[0].balance_amount == "1000.00"
 
 
 def test_expense_payment_rejects_unauthorized_or_stale_answers(live):
