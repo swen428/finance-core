@@ -15,12 +15,13 @@ unit tests with synthetic decoder or OCR fault adapters.
 
 ## Execution and historical read compatibility
 
-New decoding admits only the exact Pillow13.0.0/pillow-heif1.8.0 installation.
-`read_verified()` also admits the complete former Pillow12.3.0 normalization
-parameter profile, with exact JSON value types and unchanged bounds. It still
-checks every original, declaration, PNG, OCR and terminal member, their hashes,
-links, permissions and operation custody. Historical read does not invoke a
-decoder or OCR, change bytes, relabel identity or migrate a fingerprint.
+New decoding uses the `large_raster_half_v1` resize policy with the exact
+Pillow 13.0.0 and pillow-heif 1.8.0 installation. `read_verified()` also
+admits the complete former no-resize parameter profiles for Pillow 12.3.0 and
+13.0.0, each paired with the original bounds and exact JSON value types. It
+checks every original, declaration, PNG, OCR and terminal member, along with
+their hashes, links, permissions and operation custody. Historical reads verify
+the original fingerprints using the evidence already retained.
 
 Reusing an old operation ID with a new decoder/code installation conflicts,
 including an old failed or UNKNOWN operation. It cannot retry decoding under
@@ -103,10 +104,25 @@ is RGB8, compression level 6, `optimize=False`, with no metadata forwarded.
 Alpha is composited onto an explicit fixed white matte so invisible RGB cannot
 become visible receipt amounts merely by dropping alpha. This policy is bound
 in the parameters and normalization metadata.
-There is no geometry resize, adaptive quality reduction, format fallback or
-claim of HDR/color fidelity. Unsupported greater-than-10-bit layouts are
-refused. Crop/rotation/mirroring specified by the original container are
-recorded as geometry transforms, not an adaptive image reduction.
+Raster sources of up to 24,000,000 pixels retain their original resolution.
+Static JPEG and PNG can use the large raster policy above 24,000,000 pixels
+and up to 50,000,000 pixels, with a limit of 8,192 pixels on either side.
+
+- The 8-bit baseline three-component JPEG path requests native half-resolution
+  decoding and checks the actual reduced dimensions before loading pixels.
+- The noninterlaced RGB8 PNG path checks the four-byte-per-pixel RGB memory
+  surface before load, applies a fixed two-by-two box reduction and releases
+  the source surface before orientation or encoding. PNG with transparency
+  or animation is outside this path.
+
+Both paths round each half dimension up when the source dimension is odd, then
+apply the validated EXIF orientation once. The manifest binds unrotated
+`source_dimensions`, final PNG `dimensions`, and `geometry_strategy`, with values
+`jpeg_decode_half_v1`, `png_box_half_v1` or `none`. HEIF aperture and orientation
+continue to be recorded as container transforms. Oversize HEIC/HEIF, unsupported
+large raster layouts, and requests that exceed processing limits remain
+eligible for a consumer's manual completion flow with the received bytes
+retained. Reduced resolution can affect OCR of fine details.
 
 ## Independent resource boundaries
 
@@ -115,6 +131,9 @@ recorded as geometry transforms, not an adaptive image reduction.
 | Actual captured input | 20,000,000 bytes |
 | Decoded image pixels | 24,000,000 |
 | Decoded plane bytes | 134,217,728 |
+| Large JPEG/PNG source pixels | 50,000,000 |
+| Large JPEG/PNG source longest side | 8,192 pixels |
+| Large PNG RGB source surface | 201,326,592 bytes |
 | PNG derivative | 20,000,000 bytes |
 | Aggregate operation temporary files | 268,435,456 bytes |
 | Decoder address space | 536,870,912 bytes |

@@ -85,6 +85,11 @@ def seam(tmp_path, monkeypatch):
                 "detected_mime_type": "image/png",
                 "source_dimensions": [4, 3],
                 "dimensions": [4, 3],
+                **(
+                    {"geometry_strategy": "none"}
+                    if media._DECODER_PARAMETERS["resize"] == "large_raster_half_v1"
+                    else {}
+                ),
                 "original_bit_depth": 8,
                 "output_mode": "RGB",
                 "alpha_policy": "white_matte",
@@ -1510,7 +1515,7 @@ def test_local_xmp_only_is_not_synthesized_exif(tmp_path):
         os.close(output_fd)
 
 
-@pytest.mark.parametrize("height", [5000, 10000], ids=["pixel_warning", "pixel_error"])
+@pytest.mark.parametrize("height", [8500, 17000], ids=["51mp", "102mp"])
 def test_local_over_pixel_png_has_resource_refusal_without_decode(tmp_path, height):
     """Use a valid pixel stream without allocating an oversized raster; not Linux proof."""
     from finance_core.intake import _receipt_media_worker as worker
@@ -1593,6 +1598,111 @@ def test_local_post_idat_exif_is_observed_before_transform(tmp_path):
     with Image.open(output) as normalized:
         assert normalized.getpixel((2, 0)) == (255, 0, 0)
         assert not normalized.info
+
+
+@pytest.fixture
+def normalize_raster_locally(tmp_path):
+    from finance_core.intake import _receipt_media_worker as worker
+
+    def normalize(original):
+        output = tmp_path / "result.png"
+        source_raw = original.read_bytes()
+        with original.open("rb") as source, output.open("xb") as target, warnings.catch_warnings():
+            old_pixel_limit = Image.MAX_IMAGE_PIXELS
+            try:
+                return worker.normalize(source.fileno(), target.fileno(), {}), output
+            finally:
+                Image.MAX_IMAGE_PIXELS = old_pixel_limit
+                assert original.read_bytes() == source_raw
+
+    return normalize
+
+
+@pytest.mark.parametrize(
+    "image_format,strategy", [("JPEG", "jpeg_decode_half_v1"), ("PNG", "png_box_half_v1")]
+)
+def test_large_raster_odd_dimensions_and_orientation_once(
+    tmp_path, normalize_raster_locally, image_format, strategy
+):
+    original = tmp_path / "original"
+    exif = Image.Exif()
+    exif[274] = 6
+    with Image.new("RGB", (6001, 4001), "white") as image:
+        image.paste((0, 0, 0), (0, 0, 20, 20))
+        image.save(original, image_format, exif=exif)
+
+    metadata, output = normalize_raster_locally(original)
+
+    assert metadata["geometry_strategy"] == strategy
+    assert metadata["source_dimensions"] == [6001, 4001]
+    assert metadata["dimensions"] == [2001, 3001]
+    assert metadata["exif_orientation"] == 6
+    with Image.open(output) as normalized:
+        assert normalized.getpixel((1995, 5)) == (0, 0, 0)
+        assert normalized.getpixel((5, 5)) == (255, 255, 255)
+        assert not normalized.info
+
+
+@pytest.mark.parametrize(
+    "image_format,mode,size,options,reason",
+    [
+        ("JPEG", "RGB", (6001, 4001), {"progressive": True}, "large_raster_layout_unsupported"),
+        ("JPEG", "L", (6001, 4001), {}, "large_raster_layout_unsupported"),
+        ("JPEG", "RGB", (9000, 2700), {}, "source_side_limit"),
+        ("PNG", "RGBA", (6001, 4001), {}, "large_raster_layout_unsupported"),
+        (
+            "PNG",
+            "RGB",
+            (6001, 4001),
+            {"transparency": (255, 255, 255)},
+            "large_raster_layout_unsupported",
+        ),
+    ],
+)
+def test_large_raster_unqualified_layout_refused_before_load(
+    tmp_path, monkeypatch, normalize_raster_locally, image_format, mode, size, options, reason
+):
+    from PIL import ImageFile
+
+    from finance_core.intake import _receipt_media_worker as worker
+
+    original = tmp_path / "original"
+    with Image.new(mode, size, "white") as image:
+        image.save(original, image_format, **options)
+
+    def refused_to_load(*args, **kwargs):
+        pytest.fail("Unqualified large raster reached decoder load")
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", refused_to_load)
+    with pytest.raises(worker.Refused) as rejected:
+        normalize_raster_locally(original)
+    expected_status = "resource_rejected" if reason == "source_side_limit" else "unsupported_input"
+    assert (rejected.value.status, rejected.value.code) == (expected_status, reason)
+    assert (tmp_path / "result.png").stat().st_size == 0
+
+
+def test_large_jpeg_actual_reduced_geometry_required_before_load(
+    tmp_path, monkeypatch, normalize_raster_locally
+):
+    from PIL import ImageFile, JpegImagePlugin
+
+    from finance_core.intake import _receipt_media_worker as worker
+
+    original = tmp_path / "original"
+    with Image.new("RGB", (6001, 4001), "white") as image:
+        image.save(original, "JPEG")
+    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "draft", lambda *args: None)
+
+    def refused_to_load(*args, **kwargs):
+        pytest.fail("Full-size JPEG reached decoder load")
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", refused_to_load)
+    with pytest.raises(worker.Refused) as rejected:
+        normalize_raster_locally(original)
+    assert (rejected.value.status, rejected.value.code) == (
+        "unsupported_input",
+        "jpeg_reduced_geometry_unavailable",
+    )
 
 
 @pytest.mark.parametrize("uid,tasks,capabilities", [(0, 1, 0), (501, 2, 0), (501, 1, 1)])
@@ -2010,27 +2120,33 @@ def test_claim_only_unknown_binds_same_intent_and_refuses_changed_request(seam, 
     assert engine.calls == len(worker_calls) == 0
 
 
-def _synthetic_historical_bundle(seam, monkeypatch):
+def _synthetic_historical_bundle(seam, monkeypatch, version="12.3.0"):
     """Synthetic identity fixture, not actual old decoder/OS qualification."""
     processor, _, request, _, _, _, _ = seam
-    original_parameters = media._DECODER_PARAMETERS
-    original_packages = processor._decoder["packages"]
-    monkeypatch.setattr(media, "_DECODER_PARAMETERS", media._HISTORICAL_DECODER_PARAMETERS)
-    processor._decoder["packages"] = {"Pillow": "12.3.0", "pillow-heif": "1.8.0"}
-    try:
+    profile = (
+        media._HISTORICAL_DECODER_PARAMETERS
+        if version == "12.3.0"
+        else media._PREVIOUS_DECODER_PARAMETERS
+    )
+    with monkeypatch.context() as historical:
+        historical.setattr(media, "_DECODER_PARAMETERS", profile)
+        historical.setattr(media, "_BOUNDS", media._PREVIOUS_BOUNDS)
+        historical.setitem(
+            processor._decoder, "packages", {"Pillow": version, "pillow-heif": "1.8.0"}
+        )
         return processor.process(**request).reference
-    finally:
-        monkeypatch.setattr(media, "_DECODER_PARAMETERS", original_parameters)
-        processor._decoder["packages"] = original_packages
 
 
-def test_historical_decoder_profile_is_read_only_without_worker_or_ocr(seam, monkeypatch):
+@pytest.mark.parametrize("version", ["12.3.0", "13.0.0"])
+def test_historical_decoder_profile_is_read_only_without_worker_or_ocr(seam, monkeypatch, version):
     processor, engine, request, _, evidence, _, worker_calls = seam
-    reference = _synthetic_historical_bundle(seam, monkeypatch)
+    reference = _synthetic_historical_bundle(seam, monkeypatch, version)
     retained = {p.name: p.read_bytes() for p in (evidence / "media_unit").iterdir()}
     verified = processor.read_verified(reference)
     assert verified.blocks[0].text == "TOTAL 12.50"
-    assert verified.manifest["normalization"]["parameters"]["Pillow"] == "12.3.0"
+    assert verified.manifest["normalization"]["parameters"]["Pillow"] == version
+    assert verified.manifest["normalization"]["parameters"]["resize"] is False
+    assert "geometry_strategy" not in verified.manifest["normalization"]["metadata"]
     with pytest.raises(media.MediaOperationConflictError):
         processor.process(**request)
     assert engine.calls == len(worker_calls) == 1
@@ -2093,6 +2209,51 @@ def test_historical_profile_requires_exact_full_typed_policy(seam, monkeypatch, 
         os.close(fd)
 
 
+@pytest.mark.parametrize("previous", [True, False])
+def test_receipt_geometry_profile_requires_its_exact_matching_bounds(seam, monkeypatch, previous):
+    processor, _, request, _, evidence, _, _ = seam
+    if previous:
+        _synthetic_historical_bundle(seam, monkeypatch, "13.0.0")
+    else:
+        processor.process(**request)
+    directory = evidence / "media_unit"
+    intent = json.loads((directory / "intent.json").read_bytes())
+    result = json.loads((directory / "result.json").read_bytes())
+    intent["bounds"] = media._BOUNDS if previous else media._PREVIOUS_BOUNDS
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(media.MediaIntegrityError, match="unknown normalization policy"):
+            processor._verify_completed_normalization(fd, intent, result, result["original"])
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        ({"geometry_strategy": "none"}, "geometry strategy"),
+        ({"detected_mime_type": "image/png"}, "geometry strategy"),
+        ({"source_dimensions": [9000, 4600]}, "geometry strategy"),
+        ({"source_dimensions": [8064, 6000]}, "derivative geometry"),
+        ({"exif_orientation": 6}, "derivative geometry"),
+    ],
+)
+def test_current_normalization_refuses_contradictory_geometry(change, match):
+    metadata = {
+        "detected_mime_type": "image/jpeg",
+        "source_dimensions": [8064, 6048],
+        "geometry_strategy": "jpeg_decode_half_v1",
+        "exif_orientation": None,
+        "source_has_alpha": False,
+        "original_bit_depth": 8,
+    }
+    media.ReceiptMediaProcessor._validate_geometry_strategy(metadata, [4032, 3024])
+    with pytest.raises(media.MediaIntegrityError, match=match):
+        media.ReceiptMediaProcessor._validate_geometry_strategy(
+            {**metadata, **change}, [4032, 3024]
+        )
+
+
 def test_old_decoder_installation_cannot_be_selected_for_new_execution(seam, monkeypatch):
     _, engine, _, source, evidence, _, worker_calls = seam
     original = media._worker_run
@@ -2109,12 +2270,22 @@ def test_old_decoder_installation_cannot_be_selected_for_new_execution(seam, mon
 
 
 @pytest.mark.parametrize("state", ["failure", "unknown"])
-def test_old_incomplete_or_failed_operations_conflict_without_retry(seam, monkeypatch, state):
+@pytest.mark.parametrize("version", ["12.3.0", "13.0.0"])
+def test_old_incomplete_or_failed_operations_conflict_without_retry(
+    seam, monkeypatch, state, version
+):
     processor, engine, request, _, evidence, _, worker_calls = seam
     original_parameters = media._DECODER_PARAMETERS
+    original_bounds = media._BOUNDS
     packages = processor._decoder["packages"]
-    monkeypatch.setattr(media, "_DECODER_PARAMETERS", media._HISTORICAL_DECODER_PARAMETERS)
-    processor._decoder["packages"] = {"Pillow": "12.3.0", "pillow-heif": "1.8.0"}
+    profile = (
+        media._HISTORICAL_DECODER_PARAMETERS
+        if version == "12.3.0"
+        else media._PREVIOUS_DECODER_PARAMETERS
+    )
+    monkeypatch.setattr(media, "_DECODER_PARAMETERS", profile)
+    monkeypatch.setattr(media, "_BOUNDS", media._PREVIOUS_BOUNDS)
+    processor._decoder["packages"] = {"Pillow": version, "pillow-heif": "1.8.0"}
     if state == "failure":
         engine.fail = True
         assert processor.process(**request).status == "engine_failed"
@@ -2129,6 +2300,7 @@ def test_old_incomplete_or_failed_operations_conflict_without_retry(seam, monkey
             processor.process(**request)
         monkeypatch.setattr(media, "_failure_injection_hook", None)
     monkeypatch.setattr(media, "_DECODER_PARAMETERS", original_parameters)
+    monkeypatch.setattr(media, "_BOUNDS", original_bounds)
     processor._decoder["packages"] = packages
     retained = {p.name: p.read_bytes() for p in (evidence / "media_unit").iterdir()}
     counts = (engine.calls, len(worker_calls))

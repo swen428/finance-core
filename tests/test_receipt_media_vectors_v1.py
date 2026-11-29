@@ -422,6 +422,9 @@ def _assert_bounds(normalization: dict[str, Any]) -> None:
         "termination_grace_seconds": 0.25,
         "normalization_wall_seconds": 30.0,
         "concurrency": 1,
+        "large_raster_source_pixels": 50_000_000,
+        "large_raster_source_side": 8192,
+        "large_png_surface_bytes": 192 * 1024**2,
     }
     parameters = normalization["parameters"]
     assert parameters == {
@@ -436,9 +439,80 @@ def _assert_bounds(normalization: dict[str, Any]) -> None:
         "alpha_policy": "white_matte",
         "png_compression_level": 6,
         "png_optimize": False,
-        "resize": False,
+        "resize": "large_raster_half_v1",
         "orientation_policy": "container_once_exif_metadata_only_refused",
     }
+
+
+@pytest.mark.parametrize(
+    "image_format,extension,strategy",
+    [("JPEG", "jpg", "jpeg_decode_half_v1"), ("PNG", "png", "png_box_half_v1")],
+    ids=["jpeg", "png"],
+)
+def test_actual_linux_large_receipt_raster(
+    image_format: str,
+    extension: str,
+    strategy: str,
+    actual_linux_lane: ActualLane,
+    traced_decoder_worker: list[dict[str, Any]],
+) -> None:
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    from finance_core.intake.receipt_media import ReceiptMediaProcessor
+
+    dimensions = (8064, 6048)
+    raw = BytesIO()
+    with Image.new("RGB", dimensions, "white") as receipt:
+        draw = ImageDraw.Draw(receipt)
+        font = ImageFont.load_default(size=148)
+        draw.multiline_text(
+            (800, 600),
+            "EXAMPLE CAFE\n2026-10-01\nTOTAL HKD 12.50",
+            font=font,
+            fill="black",
+            spacing=32,
+        )
+        receipt.save(raw, image_format)
+    source_raw = raw.getvalue()
+
+    case_root = actual_linux_lane.run_root / f"large-{extension}"
+    source_root = case_root / "source"
+    evidence_root = case_root / "evidence"
+    case_root.mkdir(mode=0o700)
+    source_root.mkdir(mode=0o700)
+    evidence_root.mkdir(mode=0o700)
+    source_path = source_root / f"receipt.{extension}"
+    _write_captured(source_path, source_raw)
+    engine = ObservedOcrEngine(actual_linux_lane.ocr_engine)
+    processor = ReceiptMediaProcessor(source_root, evidence_root, ocr_engine=engine)
+    case = {
+        "kind": "large_raster",
+        "declared_mime_type": f"image/{image_format.lower()}",
+        "original_filename": source_path.name,
+        "expected": {"status": "succeeded", "outcome_code": "ok"},
+        "ocr_contains": ["EXAMPLE CAFE", "2026-10-01", "TOTAL HKD 12.50"],
+    }
+    result, verified, proof = _execute_operation(
+        processor=processor,
+        engine=engine,
+        worker_calls=traced_decoder_worker,
+        source_relative_path=source_path.name,
+        operation_id=f"media_vector_large_{extension}",
+        case=case,
+        source_raw=source_raw,
+        source_path=source_path,
+        operation_evidence=evidence_root,
+        vector_archive_sha256=None,
+        ocr_config_sha256=actual_linux_lane.ocr_config_sha256,
+    )
+    assert result.reference is not None and verified is not None
+    metadata = verified.manifest["normalization"]["metadata"]
+    assert metadata["source_dimensions"] == list(dimensions)
+    assert metadata["dimensions"] == [4032, 3024]
+    assert metadata["geometry_strategy"] == strategy
+    _write_proof(case_root / "proof.json", proof)
 
 
 def _assert_corner_oracle(
@@ -515,7 +589,7 @@ def _execute_operation(
     source_raw: bytes,
     source_path: Path,
     operation_evidence: Path,
-    vector_archive_sha256: str,
+    vector_archive_sha256: str | None,
     ocr_config_sha256: str,
     pixel_reference_source: bytes | None = None,
 ) -> tuple[Any, Any, dict[str, Any]]:
@@ -677,7 +751,7 @@ def _execute_operation(
     if case["kind"] == "heif_large_supported":
         assert metadata["source_dimensions"] == case["dimensions"]
         assert metadata["dimensions"] == case["dimensions"]
-        assert normalization["parameters"]["resize"] is False
+        assert metadata["geometry_strategy"] == "none"
 
     ocr_raw = (operation_dir / "ocr.json").read_bytes()
     ocr_payload = _strict_json(ocr_raw)
