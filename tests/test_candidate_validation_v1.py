@@ -815,6 +815,8 @@ def test_collector_binds_api_inventory_archive_and_latest_pr_state(monkeypatch) 
         "tests/instance_admission_support_v1.py",
         "tests/test_daily_evidence_callback_scope_v1.py",
         "tests/test_daily_opening_changes_v1.py",
+        "finance_core/parser_proposals/daily_expense_text_v1.py",
+        "tests/test_daily_expense_text_v1.py",
         "tests/test_daily_accounts_contracts_v1.py",
         "tests/test_daily_accounts_lifecycle_v1.py",
         "tests/test_daily_movements_lifecycle_v1.py",
