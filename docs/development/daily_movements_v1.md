@@ -116,7 +116,8 @@ use the existing text reference. Core independently authenticates the capture
 and the original posted receipt before accepting the current target fact. A
 separate review delivery and new human confirmation govern the change. The
 original receipt, fresh instruction, delivery and confirmation use distinct
-evidence. A change cannot reuse a prior version's delivery or confirmation.
+evidence. A change cannot reuse an earlier delivery or confirmation for the
+same record, including the delivery of an unconfirmed review.
 Subsequent changes link to the current fact version and preserve the original
 receipt, decisions and economic identity. A receipt correction retains the expense kind.
 Complete history containing this reference requires a Core version that supports

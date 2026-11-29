@@ -888,6 +888,7 @@ def _verify_record(service, conn, record_id, *, _rows=None):
             values,
             action.evidence_id,
             delivery_id=delivery["evidence_id"],
+            before_seq=fact["commit_seq"],
             _rows=_rows,
         ):
             raise LifecycleError("Receipt change requires separate confirmation evidence")

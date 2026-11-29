@@ -572,6 +572,18 @@ def test_receipt_correction_then_void_retain_original_and_post_once(posted_recei
     assert original_source.raw_input == ""
     assert original_source.original_sha256 != hashlib.sha256(b"").hexdigest()
     assert reader.collect().balances[0].balance_amount == "92.50"
+    _register_receipt_change(ledger, port, target, "old-correction", "movement_correct")
+    old_proposal = _propose_receipt_change(
+        service, port, target, "old-correction", "movement_correct"
+    )
+    old_card = service.prepare_review(old_proposal.proposal_id, old_proposal.version)
+    service.record_delivery(old_card.review_id, "unconfirmed-delivery")
+
+    _register_receipt_change(ledger, port, target, "unconfirmed-delivery", "movement_correct")
+    with pytest.raises(LifecycleError, match="Exact fresh reply required"):
+        service.expected_movement_change(
+            record_id, target.fact_ref, "unconfirmed-delivery", "movement_correct"
+        )
     source_ref = _register_receipt_change(ledger, port, target, "correction", "movement_correct")
     expected = service.expected_movement_change(
         record_id, target.fact_ref, "correction", "movement_correct"
@@ -595,7 +607,12 @@ def test_receipt_correction_then_void_retain_original_and_post_once(posted_recei
             service.record_delivery(card.review_id, used)
     service.record_delivery(card.review_id, "correction-delivery")
     before_invalid = reader.collect()
-    for used in ("correction", original_source.evidence_id, "correction-delivery"):
+    for used in (
+        "correction",
+        original_source.evidence_id,
+        "correction-delivery",
+        "unconfirmed-delivery",
+    ):
         with pytest.raises(LifecycleError, match="Daily action or callback state mismatch"):
             service.confirm(card.review_id, used, "invalid-confirmation")
     assert reader.collect() == before_invalid

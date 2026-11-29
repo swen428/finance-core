@@ -267,15 +267,31 @@ def _instruction_link(service, conn, instruction, target, previous, *, current=F
     return value
 
 
-def _reuses_receipt_review_evidence(conn, record_id, version, evidence_id):
-    return (
+def _reuses_receipt_review_evidence(conn, record_id, evidence_id, *, before_seq=None):
+    # A delivered card is evidence even if the review expired without a decision.
+    # During audit, a later delivery or decision cannot change an earlier verdict.
+    return bool(
         conn.execute(
-            "SELECT 1 FROM l2_decisions d LEFT JOIN l2_deliveries dl ON dl.review_id=d.review_id "
-            "WHERE d.record_id=? AND d.version<=? "
-            "AND (d.action_evidence_id=? OR dl.evidence_id=?) LIMIT 1",
-            (record_id, version, evidence_id, evidence_id),
-        ).fetchone()
-        is not None
+            "SELECT EXISTS ("
+            "SELECT 1 FROM l2_deliveries dl JOIN l2_reviews r ON r.review_id=dl.review_id "
+            "JOIN l2_events e ON e.kind='delivery' AND e.entity_id=dl.review_id "
+            "WHERE dl.evidence_id=? AND r.record_id=? AND (? IS NULL OR e.seq<?)"
+            ") OR EXISTS ("
+            "SELECT 1 FROM l2_decisions d JOIN l2_facts f "
+            "ON f.record_id=d.record_id AND f.version=d.version "
+            "WHERE d.action_evidence_id=? AND d.record_id=? AND (? IS NULL OR f.commit_seq<?)"
+            ")",
+            (
+                evidence_id,
+                record_id,
+                before_seq,
+                before_seq,
+                evidence_id,
+                record_id,
+                before_seq,
+                before_seq,
+            ),
+        ).fetchone()[0]
     )
 
 
@@ -302,7 +318,7 @@ def _actual_expected(service, conn, expected, *, proposal_version, proposal_seq,
         if expected.reply_evidence_id in {source["evidence_id"], original_action} or (
             receipt_ref is not None
             and _reuses_receipt_review_evidence(
-                conn, expected.record_id, expected.expected_version, expected.reply_evidence_id
+                conn, expected.record_id, expected.reply_evidence_id, before_seq=proposal_seq
             )
         ):
             raise LifecycleError("Exact fresh movement reply required")
@@ -511,7 +527,7 @@ def reuses_target_selection_evidence(service, conn, expected, action_evidence_id
 
 
 def _reuses_receipt_change_evidence(
-    service, conn, expected, values, evidence_id, *, delivery_id=None, _rows=None
+    service, conn, expected, values, evidence_id, *, delivery_id=None, before_seq=None, _rows=None
 ):
     receipt_ref = _receipt_change_source_ref(expected)
     return receipt_ref is not None and (
@@ -523,7 +539,7 @@ def _reuses_receipt_change_evidence(
             delivery_id,
         }
         or _reuses_receipt_review_evidence(
-            conn, expected.record_id, expected.expected_version, evidence_id
+            conn, expected.record_id, evidence_id, before_seq=before_seq
         )
         or (
             delivery_id is None
@@ -646,13 +662,19 @@ def verify_review(service, conn, review, *, _rows=None):
         ).fetchone()
     )
     if delivery:
-        if _reuses_receipt_change_evidence(
-            service, conn, expected, values, delivery["evidence_id"], _rows=_rows
-        ):
-            raise LifecycleError("Receipt change requires separate delivery evidence")
-        _require_prefix(
+        delivery_seq = _require_prefix(
             conn, expected, proposal, "delivery", review_id=review["review_id"], _rows=_rows
         )
+        if _reuses_receipt_change_evidence(
+            service,
+            conn,
+            expected,
+            values,
+            delivery["evidence_id"],
+            before_seq=delivery_seq,
+            _rows=_rows,
+        ):
+            raise LifecycleError("Receipt change requires separate delivery evidence")
         actual = (
             receipt_posting.read_delivery(service, conn, expected, review, delivery["evidence_id"])
             if receipt
@@ -817,8 +839,7 @@ class DailyMovementServiceV1:
             instruction = _source_instruction(source)
         else:
             if reply in {source["evidence_id"], original_action} or (
-                receipt_ref is not None
-                and _reuses_receipt_review_evidence(conn, record_id, ref.version, reply)
+                receipt_ref is not None and _reuses_receipt_review_evidence(conn, record_id, reply)
             ):
                 raise LifecycleError("Exact fresh reply required")
             actual = service.port.source(conn, reply)
@@ -1157,7 +1178,7 @@ class DailyMovementServiceV1:
             expected, retained_delivery = verify_review(service, conn, row)
             receipt = type(expected) is receipt_posting._ReceiptExpectedMovementV1
             values = strict_json(row["values_json"])
-            if _reuses_receipt_change_evidence(
+            if retained_delivery is None and _reuses_receipt_change_evidence(
                 service, conn, expected, values, delivery_evidence_id
             ):
                 raise LifecycleError("Receipt change requires separate delivery evidence")
