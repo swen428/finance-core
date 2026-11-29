@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import datetime
 import re
-import unicodedata
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_EVEN, Context, DecimalException, InvalidOperation, localcontext
@@ -102,14 +101,10 @@ _NUM_RE = re.compile(rf"(?<![\dA-Za-z.,])({_AMOUNT_TOKEN_PATTERN})(?![\dA-Za-z.,
 # Explicit total labels only; SUBTOTAL is excluded by the negative lookbehind.
 _TOTAL_LABEL_RE = re.compile(r"(?<![A-Z])(GRAND\s+TOTAL|NET\s+TOTAL|AMOUNT\s+DUE|TOTAL)(?![A-Z])")
 _CHINESE_MEDIA_TOTAL_LABEL_RE = re.compile(r"^\s*(?:合|[总總])\s*[计計](?:\s*[:：])?\s*")
-# Recognize monetary-looking rows here. The strict value parser still decides
-# whether their notation can be interpreted without guessing a currency.
-_CHINESE_MEDIA_MONEY_START = r"[-+－＋–−($¥￥A-ZＡ-Ｚ\d]"
-_CHINESE_MEDIA_MONEY_START_RE = re.compile(
-    rf"{_CHINESE_MEDIA_MONEY_START}|"
-    r"(?:新\s*[币幣]|新\s*加\s*坡\s*元|人\s*民\s*[币幣]|令\s*吉|"
-    r"[港马馬台臺美澳日欧歐]\s*[币幣元圓])"
-    rf"(?=\s*{_CHINESE_MEDIA_MONEY_START})"
+_CHINESE_MEDIA_OTHER_LABEL_RE = re.compile(
+    r"^(?:SUB\s*TOTAL|TAX|GST|VAT|DISCOUNT|POINTS|QTY|QUANTITY|PERCENTAGE|"
+    r"小\s*[计計]|[税稅](?:\s*[费費额額])?|折\s*扣|[优優]\s*惠|[数數]\s*量|"
+    r"[积積]\s*分|比\s*[例率])\s*[:：]?\s*"
 )
 _CHINESE_MEDIA_NON_MONEY_RE = re.compile(
     rf"(?:{_AMOUNT_TOKEN_PATTERN})\s*(?:[件个個张張份袋箱盒%％]|[积積]\s*分)"
@@ -625,13 +620,8 @@ def _bilingual_total_unresolved(
         if label is None:
             continue
         value_text = line.upper[label.end() :].strip()
-        if any(keyword in value_text for keyword in _NEGATIVE_KEYWORDS) or not any(
-            character.isdecimal() for character in value_text
-        ):
-            continue
-        if _CHINESE_MEDIA_NON_MONEY_RE.fullmatch(value_text) or not (
-            _CHINESE_MEDIA_MONEY_START_RE.match(value_text)
-            or unicodedata.category(value_text[0]) == "Sc"
+        if not any(character.isdecimal() for character in value_text) or (
+            _is_chinese_media_other_value(value_text)
         ):
             continue
         other = _extract_media_total_value(value_text, flags)
@@ -649,6 +639,18 @@ def _bilingual_total_unresolved(
             flags.add(FLAG_CONFLICTING_TOTALS)
             return True
     return False
+
+
+def _is_chinese_media_other_value(value: str) -> bool:
+    """Exclude a clearly separate row, requiring its role before the value."""
+    role = _CHINESE_MEDIA_OTHER_LABEL_RE.match(value)
+    if role is None:
+        return _CHINESE_MEDIA_NON_MONEY_RE.fullmatch(value) is not None
+    role_value = value[role.end() :].lstrip("-−－").lstrip()
+    return (
+        _MEDIA_TOTAL_VALUE_RE.fullmatch(role_value) is not None
+        or _CHINESE_MEDIA_NON_MONEY_RE.fullmatch(role_value) is not None
+    )
 
 
 def _extract_line_total(upper_line: str) -> tuple[str | None, str] | None:

@@ -279,9 +279,10 @@ currency markers, or malformed amount on such a row leaves both amount and
 currency unresolved for manual completion. Repeating the same amount without
 a currency marker leaves the explicit currency and evidence from the English
 total eligible for suggestion. The Chinese rows corroborate the English total.
-Monetary-looking prefixes such as `新币`, `新幣`, and `￥` keep the total
-pending when the strict value parser cannot interpret the notation. Counts,
-points, and percentages are excluded.
+When corroborating an English total, the parser checks every numeric row that
+begins with one of these labels. Unrecognized currency notation and annotations
+on a total keep it pending for manual completion. Explicit standalone subtotals,
+taxes, discounts, counts, points, and percentages are excluded.
 The legacy parser versions `v1` and `v2` retain their original interpretation.
 
 Other engine layouts and unavailable or failed media references require a

@@ -784,6 +784,9 @@ def test_read_total_fields_from_verified_local_receipt(seam, monkeypatch, sample
         ("SGD 12.50", (("合計", "USD", "12.50"),), "conflicting_total_candidates"),
         ("SGD 12.60", (("合计：新币", "12.50"),), "total_amount_invalid"),
         ("SGD 12.60", (("合計:新幣12.50",),), "total_amount_invalid"),
+        ("SGD 12.60", (("合计：新元12.50",),), "total_amount_invalid"),
+        ("SGD 12.60", (("合计：新加坡币12.50",),), "total_amount_invalid"),
+        ("SGD 12.60", (("合計：星灣貨幣", "12.50"),), "total_amount_invalid"),
         ("SGD 12.50", (("合", "計", "新", "幣", "12.5"),), "total_amount_invalid"),
         ("SGD 12.60", (("合计：Ｓ＄12.50",),), "total_amount_invalid"),
         ("CNY 12.60", (("合计：￥12.50",),), "total_amount_invalid"),
@@ -791,6 +794,9 @@ def test_read_total_fields_from_verified_local_receipt(seam, monkeypatch, sample
         ("CNY 12.50", (("合计", "￥", "12.50"),), "total_amount_invalid"),
         ("SGD 12.50", (("合计", "₹12.50"),), "total_amount_invalid"),
         ("SGD 12.50", (("总计", "12", ".50"),), "total_amount_invalid"),
+        ("SGD 12.60", (("合计：SGD", "12.50", "TAX"),), "total_amount_invalid"),
+        ("SGD 12.60", (("合计：12.50含税",),), "total_amount_invalid"),
+        ("SGD 12.60", (("合计：TAX INCLUDED", "12.50"),), "total_amount_invalid"),
         (
             "SGD 12.50",
             (
@@ -798,7 +804,7 @@ def test_read_total_fields_from_verified_local_receipt(seam, monkeypatch, sample
                 ("稅費合計", "3.10"),
                 ("折扣合計", "1.00"),
                 ("合计：稅費", "1.60"),
-                ("合计：新币优惠", "1.60"),
+                ("合计：优惠", "1.60"),
                 ("合計 TAX", "1.60"),
                 ("合計", "12", "件"),
                 ("合計", "50", "积分"),
