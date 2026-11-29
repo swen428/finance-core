@@ -198,8 +198,9 @@ receipt-media worker through `tests/test_receipt_media_vectors_v1.py`. It uses
 the exact hash-locked optional `media` dependencies and the separately pinned
 local Tesseract preparation. `FINANCE_LINUX_MEDIA_REQUIRED=1` makes a missing
 platform, decoder or OCR configuration fail; the JUnit inventory must contain
-exactly 50 named tests (the archive check and all 49 media cases), each executed
-with zero skips/errors/failures. A fresh non-root account owns separate pinned
+exactly 52 named tests (the archive check, all 49 archived media cases and two
+generated large raster cases for JPEG and PNG), each executed with zero
+skips/errors/failures. A fresh non-root account owns separate pinned
 OCR assets, with no effective/permitted capabilities and verified UID/cgroup
 process headroom before the bounded worker starts. The test account cannot
 write the checkout or dependency environment. The lane preserves

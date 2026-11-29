@@ -599,7 +599,7 @@ def test_linux_media_is_mandatory_and_preserves_failure_evidence() -> None:
     assert "FINANCE_LINUX_MEDIA_REQUIRED=1" in section
     assert 'FINANCE_LINUX_OCR_CONFIG="$media_root/work/ocr/ocr_engine.json"' in section
     assert "tests/test_receipt_media_vectors_v1.py" in section
-    assert 'totals["tests"] != 50' in section
+    assert 'totals["tests"] != 52' in section
     assert "continue-on-error" not in section
     assert "always() && runner.os == 'Linux'" in section
     assert "${{ runner.temp }}/linux-media/" in section
@@ -1618,10 +1618,12 @@ def _media_report(path: Path, *, totals: tuple[int, int, int, int], variation: s
             isinstance(target, ast.Name) and target.id == "required_ids" for target in node.targets
         )
     )
-    names = ["test_vector_archive_is_bounded_synthetic_and_hash_verified"] + [
-        f"test_actual_linux_receipt_media_vector[{case}]" for case in ids
-    ]
-    assert len(names) == len(set(names)) == 50
+    names = [
+        "test_vector_archive_is_bounded_synthetic_and_hash_verified",
+        "test_actual_linux_large_receipt_raster[jpeg]",
+        "test_actual_linux_large_receipt_raster[png]",
+    ] + [f"test_actual_linux_receipt_media_vector[{case}]" for case in ids]
+    assert len(names) == len(set(names)) == 52
     if variation == "duplicate":
         names[-1] = names[-2]
     elif variation == "missing":
@@ -1644,15 +1646,15 @@ def _media_report(path: Path, *, totals: tuple[int, int, int, int], variation: s
 @pytest.mark.parametrize(
     ("totals", "variation", "expected_exit"),
     [
-        ((49, 0, 0, 0), "", 1),
-        ((50, 1, 0, 0), "", 1),
-        ((50, 0, 1, 0), "", 1),
-        ((50, 0, 0, 1), "", 1),
-        ((50, 0, 0, 0), "duplicate", 1),
-        ((50, 0, 0, 0), "missing", 1),
-        ((50, 0, 0, 0), "unknown", 1),
-        ((50, 0, 0, 0), "hidden_skip", 1),
-        ((50, 0, 0, 0), "", 0),
+        ((51, 0, 0, 0), "", 1),
+        ((52, 1, 0, 0), "", 1),
+        ((52, 0, 1, 0), "", 1),
+        ((52, 0, 0, 1), "", 1),
+        ((52, 0, 0, 0), "duplicate", 1),
+        ((52, 0, 0, 0), "missing", 1),
+        ((52, 0, 0, 0), "unknown", 1),
+        ((52, 0, 0, 0), "hidden_skip", 1),
+        ((52, 0, 0, 0), "", 0),
     ],
 )
 def test_actual_media_proof_rejects_incomplete_or_skipped_inventory(
@@ -1676,7 +1678,7 @@ def test_actual_media_report_refuses_unsafe_files(tmp_path: Path, unsafe: str) -
     import sys
 
     report = tmp_path / "proof.xml"
-    _media_report(report, totals=(50, 0, 0, 0))
+    _media_report(report, totals=(52, 0, 0, 0))
     owner = os.getuid()
     if unsafe == "symlink":
         original = tmp_path / "original.xml"

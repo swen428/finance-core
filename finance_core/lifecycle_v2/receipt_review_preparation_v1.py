@@ -306,6 +306,7 @@ class ReceiptReviewReaderV1:
         processor: ReceiptMediaProcessor | None = None,
         reference: MediaOcrReference | None = None,
         retained_evidence_root: str | Path | None = None,
+        parser_version: str | None = None,
     ) -> ReceiptReviewPreparationV1 | None:
         """Read a complete payment from original evidence on one protected transaction."""
         recorded = _read_optional_recorded_fields(
@@ -314,6 +315,7 @@ class ReceiptReviewReaderV1:
             processor,
             reference,
             retained_evidence_root=retained_evidence_root,
+            parser_version=parser_version,
         )
         with self._boundary._read() as (service, conn):
             _audit(service, conn)
@@ -327,6 +329,7 @@ class ReceiptReviewReaderV1:
         processor: ReceiptMediaProcessor | None = None,
         reference: MediaOcrReference | None = None,
         retained_evidence_root: str | Path | None = None,
+        parser_version: str | None = None,
     ):
         """Read the separately observed review fields without creating a review or fact."""
         recorded = _read_optional_recorded_fields(
@@ -335,6 +338,7 @@ class ReceiptReviewReaderV1:
             processor,
             reference,
             retained_evidence_root=retained_evidence_root,
+            parser_version=parser_version,
         )
         with self._boundary._read() as (service, conn):
             _audit(service, conn)
@@ -365,6 +369,7 @@ class ReceiptReviewReaderV1:
         processor: ReceiptMediaProcessor | None = None,
         reference: MediaOcrReference | None = None,
         retained_evidence_root: str | Path | None = None,
+        parser_version: str | None = None,
     ) -> ReceiptExpenseCandidateV1 | None:
         """Compile reviewed receipt fields for a subsequent independent confirmation."""
         preview = self.expense_confirmation_preview(
@@ -372,6 +377,7 @@ class ReceiptReviewReaderV1:
             processor=processor,
             reference=reference,
             retained_evidence_root=retained_evidence_root,
+            parser_version=parser_version,
         )
         return None if preview is None else preview.candidate
 
@@ -382,6 +388,7 @@ class ReceiptReviewReaderV1:
         processor: ReceiptMediaProcessor | None = None,
         reference: MediaOcrReference | None = None,
         retained_evidence_root: str | Path | None = None,
+        parser_version: str | None = None,
     ) -> ReceiptExpenseConfirmationPreviewV1 | None:
         """Read the complete expense and its verified payment account for display."""
         from .receipt_expense_candidate_v1 import (
@@ -394,6 +401,7 @@ class ReceiptReviewReaderV1:
             processor=processor,
             reference=reference,
             retained_evidence_root=retained_evidence_root,
+            parser_version=parser_version,
         )
         if fields is None or fields.missing_movement_fields:
             return None
