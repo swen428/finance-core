@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Protocol
 
+_ORDINARY_HELD_READ_PREFIX = "ordinary-held-read-v1-"
+
 
 class LifecycleError(ValueError):
     """An operation lacks current, exact evidence or violates lifecycle state."""

@@ -1853,6 +1853,107 @@ def _manual_historical_target(
 
 
 @pytest.mark.parametrize("original", [True], indirect=True)
+def test_ordinary_held_read_binds_approved_publication_and_refuses_promotion(
+    original, tmp_path, monkeypatch
+):
+    from finance_core.lifecycle_v2.single_host_runtime_v1 import admit_single_host_runtime_v1
+
+    old, old_owner, old_service, _ = original
+    old_owner.close()
+    source_binding = replace(old_service.binding, environment="single-host-real")
+    registration = admit_single_host_runtime_v1(
+        old, source_binding, operation_id="source-registration", approval_ref="approved"
+    )
+    port = DailyPort()
+    with acquire_production_owner(old) as owner:
+        source = LedgerService(
+            owner, port, source_binding, clock=lambda: NOW, runtime_admission=registration
+        )
+        _, _, _, account = create(source, port, DailyAccountServiceV1(source))
+        audit = source.reader().full_audit()
+        cut, path = _cut(source, tmp_path)
+
+    history_hash = "c" * 64
+    generation = HistoricalGenerationV1(source_binding, cut, history_hash, audit["audit_sha256"])
+    publication = "d" * 64
+    approvals = {}
+    root = tmp_path / "ordinary-held"
+    root.mkdir(mode=0o700)
+    target = synthetic_config(
+        root,
+        monkeypatch,
+        instance_id="ordinary-held",
+        application_schema=old.application_schema,
+        verifier=lambda ref, action, checksum: approvals.get((ref, action)) == checksum,
+    )
+    binding = RuntimeBinding("ordinary-held", "new-generation", "user", "chat")
+    material = dict(
+        application_history_sha256=history_hash,
+        historical_generations=(generation,),
+        ordinary_archive_sha256=publication,
+    )
+
+    def audit_application(_conn, exact_cut, audit_core):
+        assert exact_cut == cut
+        assert audit_core(port, source_binding) == audit
+        return history_hash
+
+    with target:
+        operation = recovery_module.ordinary_held_read_prepare_operation_id_v1(
+            target_binding_sha256=target.binding_sha256,
+            cut=cut,
+            application_history_sha256=history_hash,
+            historical_generations=(generation,),
+            archive_sha256=publication,
+        )
+        context = {
+            "format": "restore-prepare-context-v1",
+            "cut_ref": cut_ref(cut),
+            "runtime_binding": asdict(binding),
+            "target_binding_sha256": target.binding_sha256,
+        }
+        approvals[("approved", "restore_prepare")] = authority._digest(
+            {
+                "binding": target._binding,
+                "action": "restore_prepare",
+                "context": {
+                    "operation_id": operation,
+                    "before_sha256": authority._digest(authority._initial_state()),
+                    "context": context,
+                },
+            }
+        )
+        held = prepare_restored_profile(
+            target, path, cut, new_binding=binding, operation_id=operation, approval_ref="approved"
+        )
+        before = inspect_instance_admission(target)
+        read = recovery_module.read_held_daily_query_snapshot_v1
+        snapshot = read(held, audit_application, **material)
+        assert snapshot.collection.accounts[0].account_id == account.account_ref.account_id
+        assert snapshot.collection.accounts[0].opening_amount == "12.30"
+        with pytest.raises(LifecycleError, match="synthetic source evidence"):
+            read(held, audit_application, **(material | {"ordinary_archive_sha256": None}))
+        with pytest.raises(LifecycleError, match="exact approved archive"):
+            read(held, audit_application, **(material | {"ordinary_archive_sha256": "e" * 64}))
+        with pytest.raises(LifecycleError, match="read-only"):
+            admit_single_host_runtime_v1(
+                target,
+                replace(binding, environment="single-host-synthetic"),
+                operation_id="register",
+                approval_ref="approved",
+            )
+        with pytest.raises(LifecycleError, match="read-only"):
+            recovery_module.manual_single_host_promotion_context_v1(
+                held,
+                isolation=None,
+                runtime_admission=None,
+                cut_observed_at=NOW,
+                accept_loss_through=NOW,
+            )
+        assert inspect_instance_admission(target) == before
+
+
+@pytest.mark.parametrize("original", [True], indirect=True)
 def test_manual_recovery_reads_original_accounts_and_posts_with_new_generation(
     original, tmp_path, monkeypatch
 ):

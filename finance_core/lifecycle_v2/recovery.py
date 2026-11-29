@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import hmac
 import os
+import re
 import sqlite3
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
@@ -46,6 +47,7 @@ from finance_core.runtime_paths import RUNTIME_ROOT_ENV
 from finance_core.sqlite_connection import configure_sqlite_connection
 
 from .contracts import (
+    _ORDINARY_HELD_READ_PREFIX,
     DailyCapacityV2,
     EvidencePort,
     LifecycleError,
@@ -580,6 +582,8 @@ def designate_restore_successor(
     operation_id: str,
     approval_ref: str,
 ) -> RestoreDesignation:
+    if restored.restore_prepare_operation_id.startswith(_ORDINARY_HELD_READ_PREFIX):
+        raise LifecycleError("Ordinary archive preparation is read-only")
     target = None
     if old_config.control_root == restored.config.control_root:
         # A designation pending in this shared root also blocks ordinary target
@@ -1096,6 +1100,8 @@ def _promote_context(
                 )
             record = _record(config, before)
             locked_target, _ = _target_from_state(restored, before, allow_completed=True)
+            if restored.restore_prepare_operation_id.startswith(_ORDINARY_HELD_READ_PREFIX):
+                raise LifecycleError("Ordinary archive preparation is read-only")
             if locked_target != target:
                 raise LifecycleError("Target changed before protected recovery admission")
             if record["state"] != "RESTORE_HELD" or record["maintenance"] is not None:
@@ -1266,18 +1272,45 @@ def _audit_held_application_history(
     return core_audit
 
 
+def ordinary_held_read_prepare_operation_id_v1(
+    *,
+    target_binding_sha256: str,
+    cut: SnapshotCut,
+    application_history_sha256: str,
+    historical_generations: tuple[HistoricalGenerationV1, ...],
+    archive_sha256: str,
+) -> str:
+    """Construct the exact preparation identity an independent operator can approve."""
+    for value in (target_binding_sha256, application_history_sha256, archive_sha256):
+        if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise LifecycleError("Ordinary held read requires exact archive and target digests")
+    return _ORDINARY_HELD_READ_PREFIX + digest(
+        {
+            "format": "ordinary-held-read-v1",
+            "target_binding_sha256": target_binding_sha256,
+            "cut_ref": cut_ref(cut),
+            "application_history_sha256": application_history_sha256,
+            "historical_generations_sha256": historical_generations_sha256_v1(
+                historical_generations
+            ),
+            "archive_sha256": archive_sha256,
+        }
+    )
+
+
 def read_held_daily_query_snapshot_v1(
     restored: RestoredProfile,
     audit_application_history: ApplicationRestoreAuditV1,
     *,
     application_history_sha256: str,
     historical_generations: tuple[HistoricalGenerationV1, ...],
+    ordinary_archive_sha256: str | None = None,
     limits: DailyReadLimitsV1 | None = None,
 ) -> DailyLedgerQuerySnapshotV1:
-    """Read the actual prepared synthetic target without granting admission.
+    """Read the prepared target without granting admission.
 
-    The installed application must independently authenticate the exact archive
-    history and its evidence ports before supplying this diagnostic verifier.
+    Ordinary-source evidence additionally needs the independent preparation
+    approval that binds the archive publication and this exact held target.
     """
     from .daily_v1.accounts import _require_daily_ledger_scope
     from .daily_v1.ledger_reader import _collect_ledger, _query_snapshot
@@ -1294,11 +1327,28 @@ def read_held_daily_query_snapshot_v1(
     _require_immediate(
         historical_generations, restored.new_binding, restored.cut, application_history_sha256
     )
-    if any(
-        item.binding.environment not in {"offline-synthetic", "single-host-synthetic"}
-        for item in historical_generations
+    ordinary_preparation = restored.restore_prepare_operation_id.startswith(
+        _ORDINARY_HELD_READ_PREFIX
+    )
+    if ordinary_archive_sha256 is None:
+        if ordinary_preparation or any(
+            item.binding.environment not in {"offline-synthetic", "single-host-synthetic"}
+            for item in historical_generations
+        ):
+            raise LifecycleError("Held daily read requires synthetic source evidence")
+    elif (
+        len(historical_generations) != 1
+        or historical_generations[0].binding.environment != "single-host-real"
+        or restored.restore_prepare_operation_id
+        != ordinary_held_read_prepare_operation_id_v1(
+            target_binding_sha256=config.binding_sha256,
+            cut=restored.cut,
+            application_history_sha256=application_history_sha256,
+            historical_generations=historical_generations,
+            archive_sha256=ordinary_archive_sha256,
+        )
     ):
-        raise LifecycleError("Held daily read requires synthetic source evidence")
+        raise LifecycleError("Ordinary held read requires the exact approved archive")
     max_records, max_versions = _read_limits(limits, None)
 
     def collect(conn):
@@ -1446,6 +1496,8 @@ def manual_single_host_promotion_context_v1(
     core_archive_origin: CoreArchiveOriginV1 | None = None,
 ) -> dict[str, Any]:
     """Describe the exact evidence and target that the trusted approver must verify."""
+    if restored.restore_prepare_operation_id.startswith(_ORDINARY_HELD_READ_PREFIX):
+        raise LifecycleError("Ordinary archive preparation is read-only")
     if (
         type(isolation) is not HostIsolationV1
         or isolation.source_instance_id != restored.cut.instance_id
