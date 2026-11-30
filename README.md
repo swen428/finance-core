@@ -30,18 +30,18 @@ Python source distribution, generic Bridge package, `component-manifest-v1.json`
 and `SHA256SUMS`. The manifest binds the release to the exact core commit, API
 contract, migration ledger, artifact names, sizes, and SHA-256 digests.
 
-For the current unreleased 0.1.7 candidate, build all three packages from the
-same clean commit. Create the two identity files with:
+Build all three packages from the same clean commit. For version 0.1.8, create
+the two identity files with:
 
 ```bash
 python scripts/build_release_manifest.py \
   --artifacts-dir dist/release \
   --source-root . \
-  --core-version 0.1.7 \
+  --core-version 0.1.8 \
   --core-commit <40-character-release-commit> \
   --api-contract-version finance-core-api-v1 \
   --migration-ledger-digest \
-  d333fff715b95938005bfb7a5bfc31ee94c29bd8c081db62b52932610e7d3850
+  b5f631a2c3f193a3c67748ba0c408232a5813a2b422f5bedd57c536aac95ea16
 ```
 
 Preparing these artifacts does not publish a release. Publication still requires

@@ -33,6 +33,9 @@ from finance_core.resources import (
 )
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+CORE_DISTRIBUTION_VERSION = tomllib.loads(
+    (REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+)["project"]["version"]
 INSTALLED_INSTANCE_TIMEOUT_SECONDS = 600
 INSTALLED_INSTANCE_STREAM_LIMIT = 64 * 1024
 PUBLIC_MONEY_EXPORTS = {
@@ -2728,6 +2731,7 @@ def _probe_installed_pdf(
 def test_built_wheel_installs_and_runs_without_the_source_checkout(tmp_path: Path) -> None:
     """A missing package/module in either artifact must fail outside the repository."""
 
+    distribution_prefix = f"finance_core-{CORE_DISTRIBUTION_VERSION}.dist-info"
     dist_dir = tmp_path / "dist"
     wheel_install_dir = tmp_path / "wheel-installed"
     sdist_install_dir = tmp_path / "sdist-installed"
@@ -2767,7 +2771,7 @@ def test_built_wheel_installs_and_runs_without_the_source_checkout(tmp_path: Pat
     assert len(wheels) == 1
     assert len(source_distributions) == 1
     with zipfile.ZipFile(wheels[0]) as archive:
-        wheel_identity = archive.read("finance_core-0.1.7.dist-info/WHEEL")
+        wheel_identity = archive.read(f"{distribution_prefix}/WHEEL")
         assert b"Generator: setuptools (84.1.0)\n" in wheel_identity
 
     subprocess.run(
@@ -3111,7 +3115,7 @@ def test_built_wheel_installs_and_runs_without_the_source_checkout(tmp_path: Pat
             ]
         )
         assert payload["distribution_name"] == "finance-core"
-        assert payload["distribution_version"] == "0.1.7"
+        assert payload["distribution_version"] == CORE_DISTRIBUTION_VERSION
         assert payload["money_module"] == "finance_core.money"
         assert payload["migration_count"] == 62
         assert [int(name[:3]) for name in payload["migration_filenames"]] == list(range(1, 63))
@@ -3165,7 +3169,6 @@ def test_built_wheel_installs_and_runs_without_the_source_checkout(tmp_path: Pat
         assert missing_runtime.returncode != 0
         assert "FINANCE_RUNTIME_ROOT is required" in missing_runtime.stderr
 
-    distribution_prefix = "finance_core-0.1.7.dist-info"
     expected_package_payloads = {
         path.relative_to(REPOSITORY_ROOT).as_posix(): path.read_bytes()
         for path in (REPOSITORY_ROOT / "finance_core").rglob("*")
@@ -3209,7 +3212,9 @@ def test_built_wheel_installs_and_runs_without_the_source_checkout(tmp_path: Pat
         assert all(member.isfile() or member.isdir() for member in members)
         member_paths = [PurePosixPath(member.name) for member in members]
         assert all(not path.is_absolute() and ".." not in path.parts for path in member_paths)
-        assert {path.parts[0] for path in member_paths} == {"finance_core-0.1.7"}
+        assert {path.parts[0] for path in member_paths} == {
+            f"finance_core-{CORE_DISTRIBUTION_VERSION}"
+        }
         files = [member for member in members if member.isfile()]
         observed_files = {PurePosixPath(member.name).parts[1:] for member in files}
         expected_source_files = {PurePosixPath(path).parts for path in expected_package_members}
@@ -3337,20 +3342,21 @@ def test_candidate_package_snapshot_refuses_source_drift(tmp_path, change):
 def _candidate_package_archives(tmp_path, payloads, *, kind=None, mutation=None):
     producer = _candidate_package_producer()
     core = producer.package_payloads(payloads)
-    wheel = tmp_path / "finance_core-0.1.7-py3-none-any.whl"
-    sdist = tmp_path / "finance_core-0.1.7.tar.gz"
+    distribution = f"finance_core-{CORE_DISTRIBUTION_VERSION}"
+    dist_info = f"{distribution}.dist-info"
+    wheel = tmp_path / f"{distribution}-py3-none-any.whl"
+    sdist = tmp_path / f"{distribution}.tar.gz"
+    generated_metadata = producer.sdist_metadata(payloads, CORE_DISTRIBUTION_VERSION)
     wheel_members = {
         **core,
-        "finance_core-0.1.7.dist-info/METADATA": producer.sdist_metadata(payloads, "0.1.7")[
-            "PKG-INFO"
-        ],
-        "finance_core-0.1.7.dist-info/RECORD": b"",
-        "finance_core-0.1.7.dist-info/WHEEL": b"Wheel-Version: 1.0\n",
+        f"{dist_info}/METADATA": generated_metadata["PKG-INFO"],
+        f"{dist_info}/RECORD": b"",
+        f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\n",
     }
     sdist_members = {
         **core,
         **{name: payloads[name] for name in producer.PROJECT_INPUTS},
-        **producer.sdist_metadata(payloads, "0.1.7"),
+        **generated_metadata,
     }
     source_paths = (
         set(core)
@@ -3384,14 +3390,14 @@ def _candidate_package_archives(tmp_path, payloads, *, kind=None, mutation=None)
             archive.writestr(first, core[first])
     with tarfile.open(sdist, "w:gz") as archive:
         for name, body in sdist_members.items():
-            member = tarfile.TarInfo("finance_core-0.1.7/" + name)
+            member = tarfile.TarInfo(f"{distribution}/{name}")
             member.size = len(body)
             if kind == "sdist" and mutation == "symlink" and name == first:
                 member.type = tarfile.SYMTYPE
                 member.linkname = "/outside"
             archive.addfile(member, io.BytesIO(body))
         if kind == "sdist" and mutation == "duplicate":
-            member = tarfile.TarInfo("finance_core-0.1.7/" + first)
+            member = tarfile.TarInfo(f"{distribution}/{first}")
             member.size = len(core[first])
             archive.addfile(member, io.BytesIO(core[first]))
     return wheel, sdist
@@ -3406,11 +3412,13 @@ def test_candidate_package_archives_reject_incomplete_or_unsafe_bytes(tmp_path, 
     payloads, _ = producer.tracked_snapshot(root, identity)
     wheel, sdist = _candidate_package_archives(tmp_path, payloads, kind=kind, mutation=mutation)
     with pytest.raises(ValueError):
-        producer.verify_distributions(wheel, sdist, payloads, "0.1.7")
+        producer.verify_distributions(wheel, sdist, payloads, CORE_DISTRIBUTION_VERSION)
 
 
 def test_candidate_package_real_locked_build_and_outside_import(tmp_path):
     producer, root, identity = _candidate_package_repository(tmp_path, complete_core=True)
+    wheel_filename = f"finance_core-{CORE_DISTRIBUTION_VERSION}-py3-none-any.whl"
+    sdist_filename = f"finance_core-{CORE_DISTRIBUTION_VERSION}.tar.gz"
     output = tmp_path / "candidate-artifact"
     before = subprocess.check_output(["git", "status", "--porcelain"], cwd=root)
     record = producer.build(root, output, identity)
@@ -3424,10 +3432,7 @@ def test_candidate_package_real_locked_build_and_outside_import(tmp_path):
         len(files)
         == len(subprocess.check_output(["git", "ls-files", "-z"], cwd=root).split(b"\0")) - 1
     )
-    assert set(record["artifacts"]) == {
-        "finance_core-0.1.7-py3-none-any.whl",
-        "finance_core-0.1.7.tar.gz",
-    }
+    assert set(record["artifacts"]) == {wheel_filename, sdist_filename}
     for name, artifact in record["artifacts"].items():
         assert hashlib.sha256((output / name).read_bytes()).hexdigest() == artifact["sha256"]
         assert (output / name).stat().st_size == artifact["size_bytes"]
@@ -3444,7 +3449,7 @@ def test_candidate_package_real_locked_build_and_outside_import(tmp_path):
             "--no-deps",
             "--target",
             str(installed),
-            str(output / "finance_core-0.1.7-py3-none-any.whl"),
+            str(output / wheel_filename),
         ],
         check=True,
         capture_output=True,
@@ -3470,7 +3475,7 @@ def test_candidate_package_complete_archive_pair_passes(tmp_path):
     producer, root, identity = _candidate_package_repository(tmp_path)
     payloads, _ = producer.tracked_snapshot(root, identity)
     wheel, sdist = _candidate_package_archives(tmp_path, payloads)
-    producer.verify_distributions(wheel, sdist, payloads, "0.1.7")
+    producer.verify_distributions(wheel, sdist, payloads, CORE_DISTRIBUTION_VERSION)
 
 
 @pytest.mark.parametrize(
@@ -3503,7 +3508,7 @@ def test_candidate_package_sdist_rejects_undeclared_or_changed_metadata(tmp_path
     with tarfile.open(sdist, "r:gz") as archive:
         for member in archive:
             members.append((member, archive.extractfile(member).read()))
-    prefix = "finance_core-0.1.7/"
+    prefix = f"finance_core-{CORE_DISTRIBUTION_VERSION}/"
     sources = "finance_core.egg-info/SOURCES.txt"
     target = {
         "changed-config": "setup.cfg",
@@ -3562,7 +3567,7 @@ def test_candidate_package_sdist_rejects_undeclared_or_changed_metadata(tmp_path
         for member, body in revised:
             archive.addfile(member, io.BytesIO(body))
     with pytest.raises(ValueError):
-        producer.verify_distributions(wheel, altered, payloads, "0.1.7")
+        producer.verify_distributions(wheel, altered, payloads, CORE_DISTRIBUTION_VERSION)
 
 
 def test_candidate_package_metadata_cannot_collectively_override_source_dependencies(tmp_path):
@@ -3587,4 +3592,6 @@ def test_candidate_package_metadata_cannot_collectively_override_source_dependen
             member.size = len(body)
             altered.addfile(member, io.BytesIO(body))
     with pytest.raises(ValueError, match="metadata differs from source recipe"):
-        producer.verify_distributions(altered_wheel, altered_sdist, payloads, "0.1.7")
+        producer.verify_distributions(
+            altered_wheel, altered_sdist, payloads, CORE_DISTRIBUTION_VERSION
+        )
