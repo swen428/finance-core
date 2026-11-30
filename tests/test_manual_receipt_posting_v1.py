@@ -4,16 +4,22 @@ import hashlib
 import sqlite3
 from contextlib import closing
 from contextvars import copy_context
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
 from finance_core.instance_admission import InstanceAdmissionError, acquire_production_owner
 from finance_core.instance_admission.sessions import _witness_for, lifecycle_read_operation
-from finance_core.lifecycle_v2.contracts import LifecycleError
+from finance_core.lifecycle_v2.contracts import LifecycleError, canonical, digest
 from finance_core.lifecycle_v2.daily_v1 import DailyLedgerReaderV1, DailyMovementServiceV1
 from finance_core.lifecycle_v2.daily_v1.accounts import _EvidenceReadPort
+from finance_core.lifecycle_v2.daily_v1.contracts import instruction_ref, strict_json
+from finance_core.lifecycle_v2.daily_v1.movement_contracts import TARGET_SELECTION_LINK
 from finance_core.lifecycle_v2.reader import audit_evidence_connection
+from finance_core.lifecycle_v2.receipt_posting_v1 import (
+    VerifiedReceiptCardDeliveryV1,
+    VerifiedReceiptConfirmActionV1,
+)
 from finance_core.lifecycle_v2.receipt_retained_manual_v1 import (
     ReceiptJournalReplyRefV1,
     VerifiedReceiptManualHistoryV1,
@@ -30,6 +36,8 @@ from finance_core.lifecycle_v2.receipt_snapshot_v1 import receipt_snapshot_evide
 from finance_core.lifecycle_v2.recovery import verify_snapshot_evidence
 from finance_core.lifecycle_v2.service import LedgerService
 from tests.daily_account_support_v1 import NOW, unknown_time
+from tests.test_daily_movements_lifecycle_v1 import fields as movement_fields
+from tests.test_daily_movements_lifecycle_v1 import movement as post_text_movement
 from tests.test_daily_transfer_facts_v1 import transfer as transfer
 from tests.test_lifecycle_v2 import live as live
 from tests.test_receipt_review_preparation_v1 import setup_payment
@@ -155,11 +163,6 @@ def _verify_admitted_cut(ledger, port, cut, lookup, expected):
 
 
 def test_manual_receipt_independent_confirmation_posts_once_and_replays(live, tmp_path):
-    from finance_core.lifecycle_v2.receipt_posting_v1 import (
-        VerifiedReceiptCardDeliveryV1,
-        VerifiedReceiptConfirmActionV1,
-    )
-
     ledger, port, source_id, fields_ref, history = _setup_receipt(live)
     daily = DailyMovementServiceV1(ledger)
     with pytest.raises(LifecycleError, match="typed receipt entry"):
@@ -454,3 +457,318 @@ def test_receipt_snapshot_qualification_is_exact_and_read_only(live, tmp_path):
         ) as bound:
             assert audit_evidence_connection(conn, bound, ledger.binding)["fact_version_count"] == 1
         assert {"snapshot_cut", "receipt_retained_manual_history_v1"} <= resolved
+
+
+@pytest.fixture
+def posted_receipt(live):
+    ledger, port, source_id, reply, _ = _setup_receipt(live)
+    service = DailyMovementServiceV1(ledger)
+    proposal = service.propose_manual_receipt_expense(source_id, reply, "receipt-proposal")
+    card = service.prepare_review(proposal.proposal_id, proposal.version)
+    delivery = VerifiedReceiptCardDeliveryV1(
+        "original-delivery",
+        card.review_id,
+        card.review_sha256,
+        "user",
+        "chat",
+        11,
+        "original-card",
+        "7" * 64,
+        4005,
+        NOW + 10,
+    )
+    port.receipt_card_delivery_v1 = lambda conn, identity: delivery
+    service.record_delivery(card.review_id, delivery.evidence_id)
+    action = VerifiedReceiptConfirmActionV1(
+        "original-confirmation",
+        card.review_id,
+        card.review_sha256,
+        delivery.evidence_id,
+        "user",
+        "chat",
+        ReceiptJournalReplyRefV1(12, "original-poll", "8" * 64, 28, 95),
+        delivery.response_id,
+        delivery.response_sha256,
+        delivery.message_id,
+        NOW + 10,
+    )
+    port.receipt_confirm_action_v1 = lambda conn, identity: action
+    original = service.confirm(card.review_id, action.evidence_id, "receipt-confirm")
+    port.remember_movement_proposal(proposal)
+    ledger.clock = lambda: NOW + 20
+    return ledger, port, service, original, action
+
+
+def _register_receipt_change(ledger, port, target, identity, kind, *, generation=None, mutate=None):
+    from finance_core.lifecycle_v2.daily_v1.movement_contracts import (
+        receipt_movement_source_ref_v1,
+    )
+
+    reason = "corrected total" if kind == "movement_correct" else "duplicate receipt"
+    raw = "excluded; " + reason
+    source = replace(port.add_source(identity, raw), source_timestamp=ledger._now())
+    port.sources[identity] = source
+    source_ref = receipt_movement_source_ref_v1(
+        port.receipt, ledger.binding.generation if generation is None else generation
+    )
+    if mutate is not None:
+        mutate(source_ref)
+    association = "selected-" + identity
+    selected = {
+        "binding": asdict(ledger.binding),
+        "source_id": target.source_id,
+        "source_sha256": digest(asdict(port.receipt)),
+        "source_instruction_ref": source_ref,
+        "instruction_ref": instruction_ref(asdict(source)),
+        "record_id": target.record_id,
+        "command_kind": kind,
+        "current_proposal": port.movement_latest[target.source_id],
+        "target_fact_ref": asdict(target.fact_ref),
+    }
+    port.movement_link_origins[association] = {"selected_target": selected}
+    port.movement_links[identity] = {
+        "evidence_id": "link-" + identity,
+        "link_json": canonical(
+            {
+                "format": "finance-daily-movement-instruction-link-v1",
+                "mode": "direct_targeted_instruction",
+                "target": selected,
+                "association_ref": {
+                    "evidence_id": association,
+                    "sha256": digest(port.movement_link_origins[association]),
+                },
+                "question": None,
+            }
+        ),
+    }
+    port.commands[identity] = {
+        "format": "finance-daily-movement-command-v1",
+        "command_kind": kind,
+        "fields": movement_fields(target.values["account_id"], "9", original="9", currency="SGD")
+        if kind == "movement_correct"
+        else {},
+        "reason_span": [raw.index(reason), len(raw)],
+    }
+    return source_ref
+
+
+def _propose_receipt_change(service, port, target, identity, kind):
+    proposal = service.propose_movement_change(
+        target.record_id,
+        identity,
+        target.fact_ref,
+        "propose-" + identity,
+        reply_evidence_id=identity,
+        command_kind=kind,
+    )
+    port.remember_movement_proposal(proposal)
+    return proposal
+
+
+def test_receipt_target_selection_requires_fresh_reply_evidence(posted_receipt):
+    ledger, port, service, original, original_action = posted_receipt
+    reader = DailyLedgerReaderV1(ledger)
+    record_id = original.receipt.record_id
+    target = reader.detail(record_id)
+    account = target.values["account_id"]
+    _, _, other = post_text_movement(
+        ledger, port, service, account, "another-expense", movement_fields(account, currency="SGD")
+    )
+    alternate = reader.detail(other.receipt.record_id)
+    _register_receipt_change(ledger, port, target, "older-correction", "movement_correct")
+    older = _propose_receipt_change(service, port, target, "older-correction", "movement_correct")
+    older_card = service.prepare_review(older.proposal_id, older.version)
+    service.record_delivery(older_card.review_id, "unconfirmed-receipt-delivery")
+
+    identity = "new-receipt-change"
+    _register_receipt_change(ledger, port, target, identity, "movement_correct")
+    registered = port.movement_links[identity]
+    link = strict_json(registered["link_json"])
+    association = link["association_ref"]["evidence_id"]
+    offered = [asdict(target.fact_ref), asdict(alternate.fact_ref)]
+
+    def select(reply_id):
+        reply = replace(port.add_source(reply_id, "1"), source_timestamp=ledger._now())
+        port.sources[reply_id] = reply
+        selection = {
+            "reply_ref": instruction_ref(asdict(reply)),
+            "offered_facts": offered,
+            "choice": 1,
+        }
+        retained = port.movement_link_origins[association]
+        retained["selection"] = selection
+        link.update(format=TARGET_SELECTION_LINK, mode="target_selection", selection=selection)
+        link["association_ref"]["sha256"] = digest(retained)
+        registered["link_json"] = canonical(link)
+
+    for used in (original_action.evidence_id, "unconfirmed-receipt-delivery"):
+        select(used)
+        with pytest.raises(LifecycleError, match="fresh receipt target selection"):
+            service.expected_movement_change(
+                record_id, target.fact_ref, identity, "movement_correct"
+            )
+
+    select("fresh-menu-answer")
+    before = reader.collect()
+    proposal = _propose_receipt_change(service, port, target, identity, "movement_correct")
+    card = service.prepare_review(proposal.proposal_id, proposal.version)
+    assert card.material["target_bundle_ref"] == asdict(target.fact_ref)
+    after = reader.collect()
+    assert after.balances == before.balances
+    assert after.expense_by_currency == before.expense_by_currency
+
+
+def test_receipt_correction_then_void_retain_original_and_post_once(posted_receipt):
+    ledger, port, service, original, original_action = posted_receipt
+    reader = DailyLedgerReaderV1(ledger)
+    record_id = original.receipt.record_id
+    target = reader.detail(record_id)
+    original_source = ledger.reader().receipt_source_v1(target.source_id)
+    assert original_source.raw_input == ""
+    assert original_source.original_sha256 != hashlib.sha256(b"").hexdigest()
+    assert reader.collect().balances[0].balance_amount == "92.50"
+    _register_receipt_change(ledger, port, target, "old-correction", "movement_correct")
+    old_proposal = _propose_receipt_change(
+        service, port, target, "old-correction", "movement_correct"
+    )
+    old_card = service.prepare_review(old_proposal.proposal_id, old_proposal.version)
+    service.record_delivery(old_card.review_id, "unconfirmed-delivery")
+
+    _register_receipt_change(ledger, port, target, "unconfirmed-delivery", "movement_correct")
+    with pytest.raises(LifecycleError, match="Exact fresh reply required"):
+        service.expected_movement_change(
+            record_id, target.fact_ref, "unconfirmed-delivery", "movement_correct"
+        )
+    source_ref = _register_receipt_change(ledger, port, target, "correction", "movement_correct")
+    expected = service.expected_movement_change(
+        record_id, target.fact_ref, "correction", "movement_correct"
+    )
+    assert (
+        strict_json(expected.instruction_link["link_json"])["target"]["source_instruction_ref"]
+        == source_ref
+    )
+    assert source_ref["source_sha256"] == expected.source_sha256 == digest(asdict(original_source))
+    assert source_ref["original_sha256"] == original_source.original_sha256
+    assert source_ref["generation"] == ledger.binding.generation
+
+    proposal = _propose_receipt_change(service, port, target, "correction", "movement_correct")
+    card = service.prepare_review(proposal.proposal_id, proposal.version)
+    assert card.material["before_values"] == target.values
+    assert card.material["reason_ref"]["quote"] == "corrected total"
+    assert card.material["instruction_ref"]["evidence_id"] == "correction"
+    assert reader.collect().balances[0].balance_amount == "92.50"
+    for used in ("correction", original_source.evidence_id, original_action.evidence_id):
+        with pytest.raises(LifecycleError, match="Receipt change requires separate delivery"):
+            service.record_delivery(card.review_id, used)
+    service.record_delivery(card.review_id, "correction-delivery")
+    before_invalid = reader.collect()
+    for used in (
+        "correction",
+        original_source.evidence_id,
+        "correction-delivery",
+        "unconfirmed-delivery",
+    ):
+        with pytest.raises(LifecycleError, match="Daily action or callback state mismatch"):
+            service.confirm(card.review_id, used, "invalid-confirmation")
+    assert reader.collect() == before_invalid
+    corrected = service.confirm(card.review_id, "correction-confirmation", "confirm-correction")
+    assert corrected.receipt.version == 2
+    assert (
+        service.confirm(card.review_id, "correction-confirmation", "confirm-correction")
+        == corrected
+    )
+    changed = reader.collect()
+    assert changed.expense_by_currency == (("SGD", "9.00"),)
+    assert changed.balances[0].balance_amount == "91.00"
+    assert len(changed.movements) == 1
+
+    current = reader.detail(record_id)
+    with pytest.raises(LifecycleError, match="stale_movement_ref"):
+        service.expected_movement_change(
+            record_id, target.fact_ref, "new-reply", "movement_correct"
+        )
+    with pytest.raises(LifecycleError, match="reply_evidence_already_used"):
+        service.expected_movement_change(
+            record_id, current.fact_ref, "correction", "movement_correct"
+        )
+    ledger.clock = lambda: NOW + 21
+    for used in (original_action.evidence_id, "correction-confirmation", "correction-delivery"):
+        _register_receipt_change(ledger, port, current, used, "movement_void")
+        with pytest.raises(LifecycleError, match="Exact fresh reply required"):
+            service.expected_movement_change(record_id, current.fact_ref, used, "movement_void")
+    assert reader.collect().balances[0].balance_amount == "91.00"
+    _register_receipt_change(ledger, port, current, "void", "movement_void")
+    void = _propose_receipt_change(service, port, current, "void", "movement_void")
+    void_card = service.prepare_review(void.proposal_id, void.version)
+    service.record_delivery(void_card.review_id, "void-delivery")
+    receipt = service.confirm(void_card.review_id, "void-confirmation", "confirm-void")
+    assert receipt.receipt.version == 3
+    assert receipt.status == "VOID"
+    assert (
+        service.confirm(original_action.review_id, original_action.evidence_id, "receipt-confirm")
+        == original
+    )
+    final = reader.collect()
+    assert final.expense_by_currency == ()
+    assert final.balances[0].balance_amount == "100.00"
+    assert reader.detail(record_id).economic_event_id == original_source.source_key
+    assert reader.history(record_id)[0] == target
+    assert ledger.reader().receipt_source_v1(target.source_id) == original_source
+    assert ledger.reader().full_audit()["fact_version_count"] == 4
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda ref: ref.update(generation="other-generation"),
+        lambda ref: ref.update(source_sha256="8" * 64),
+        lambda ref: ref.update(original_sha256=hashlib.sha256(b"").hexdigest()),
+        lambda ref: ref.pop("source_sha256"),
+    ],
+)
+def test_receipt_change_rejects_changed_or_incomplete_origin_reference(posted_receipt, mutate):
+    ledger, port, service, original, _ = posted_receipt
+    reader = DailyLedgerReaderV1(ledger)
+    target = reader.detail(original.receipt.record_id)
+    before = ledger.reader().full_audit()
+    _register_receipt_change(ledger, port, target, "correction", "movement_correct", mutate=mutate)
+    with pytest.raises(LifecycleError):
+        _propose_receipt_change(service, port, target, "correction", "movement_correct")
+    assert ledger.reader().full_audit() == before
+
+
+def test_receipt_change_rejects_reinterpreting_original_as_text(posted_receipt):
+    ledger, port, service, original, _ = posted_receipt
+    target = DailyLedgerReaderV1(ledger).detail(original.receipt.record_id)
+
+    def substitute_text(ref):
+        del ref["generation"], ref["source_sha256"]
+        ref["format"] = "finance-daily-instruction-ref-v1"
+        ref["original_sha256"] = hashlib.sha256(port.receipt.raw_input.encode()).hexdigest()
+
+    _register_receipt_change(
+        ledger, port, target, "correction", "movement_correct", mutate=substitute_text
+    )
+    with pytest.raises(LifecycleError, match="movement_instruction_target_mismatch"):
+        _propose_receipt_change(service, port, target, "correction", "movement_correct")
+
+
+def test_receipt_change_rejects_candidate_text_and_changed_media(posted_receipt):
+    ledger, port, service, original, original_action = posted_receipt
+    target = DailyLedgerReaderV1(ledger).detail(original.receipt.record_id)
+    for reused in (None, port.receipt.evidence_id, original_action.evidence_id):
+        if reused is not None:
+            port.add_source(reused, "fabricated old instruction")
+        with pytest.raises(LifecycleError):
+            service.expected_movement_change(
+                target.record_id, target.fact_ref, reused, "movement_void"
+            )
+    _register_receipt_change(ledger, port, target, "void", "movement_void")
+    original_reply = port.sources["void"]
+    port.sources["void"] = replace(original_reply, original_sha256=port.receipt.original_sha256)
+    with pytest.raises(LifecycleError, match="Invalid authenticated instruction"):
+        _propose_receipt_change(service, port, target, "void", "movement_void")
+    port.sources["void"] = original_reply
+    port.receipt = replace(port.receipt, original_message_sha256="9" * 64)
+    with pytest.raises(LifecycleError, match="Original receipt evidence changed"):
+        _propose_receipt_change(service, port, target, "void", "movement_void")

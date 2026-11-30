@@ -105,6 +105,25 @@ pure initial identity after capture, before an adapter registers that original
 source's association. Core independently rebuilds and compares that same identity;
 callers cannot override final identity or authority with the helper.
 
+For a posted ordinary expense created from a typed manual or OCR receipt,
+`receipt_movement_source_ref_v1(source, generation)` projects the authenticated
+original `VerifiedReceiptSourceV1` and its capture generation. Its reference
+format is `finance-daily-receipt-movement-source-ref-v1`. `source_sha256`
+commits to the complete typed source, including the original caption and message
+hash. `original_sha256` identifies the received media. The reference belongs in
+`source_instruction_ref`; the actual correction or VOID instruction and reason
+use the existing text reference. Core independently authenticates the capture
+and the original posted receipt before accepting the current target fact. A
+separate review delivery and new human confirmation govern the change. The
+original receipt, fresh instruction, delivery and confirmation use distinct
+evidence. A change cannot reuse an earlier delivery or confirmation for the
+same record, including the delivery of an unconfirmed review. A reply selecting
+the record from a menu also requires fresh evidence distinct from those roles.
+Subsequent changes link to the current fact version and preserve the original
+receipt, decisions and economic identity. A receipt correction retains the expense kind.
+Complete history containing this reference requires a Core version that supports
+the reference.
+
 The canonical link JSON has exactly `format` (the
 `finance-daily-movement-instruction-link-v1` marker), `mode`, `target`,
 `association_ref` (`evidence_id`, `sha256`) and `question`:

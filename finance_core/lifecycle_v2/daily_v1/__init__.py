@@ -69,6 +69,7 @@ from .movement_contracts import (
     VerifiedMovementInstructionLinkV1,
     VerifiedMovementProposalV1,
     movement_record_id_v1,
+    receipt_movement_source_ref_v1,
 )
 from .movements import DailyMovementServiceV1
 
@@ -78,6 +79,7 @@ __all__ += [
     "MovementInstructionTargetV1",
     "VerifiedMovementInstructionLinkV1",
     "movement_record_id_v1",
+    "receipt_movement_source_ref_v1",
     "VerifiedMovementProposalV1",
     "DailyMovementReceiptV1",
     "DailyLedgerReaderV1",

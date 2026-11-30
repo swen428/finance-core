@@ -10,7 +10,14 @@ from decimal import Decimal
 
 from finance_core.money import MoneyValidationError, normalize_currency
 
-from ..contracts import CommitReceipt, LifecycleError, RuntimeBinding, canonical, digest
+from ..contracts import (
+    CommitReceipt,
+    LifecycleError,
+    RuntimeBinding,
+    VerifiedReceiptSourceV1,
+    canonical,
+    digest,
+)
 from .contracts import (
     AccountDefinitionRefV1,
     BundleFactRefV1,
@@ -41,6 +48,7 @@ EXPENSE_PAYMENT_LINK = "finance-daily-expense-payment-link-v1"
 EXPENSE_PAYMENT_MISSING = ("account_amount", "account_id")
 _AMOUNT_TOKEN = r"[0-9]+(?:\.[0-9]+)?"
 _PAYMENT_REPLY = re.compile(rf"([1-9][0-9]?) ([A-Z]{{3}}) ({_AMOUNT_TOKEN})")
+RECEIPT_SOURCE_REF = "finance-daily-receipt-movement-source-ref-v1"
 CORRECTION_OPENING_BASIS = "authenticated_correction_opening_reply"
 COMMANDS = frozenset({"movement_create", "movement_correct", "movement_void"})
 FIELDS = frozenset(
@@ -65,6 +73,55 @@ def movement_record_id_v1(source_id):
     return "movement-" + digest(["finance-daily-movement-id-v1", source_id])
 
 
+def receipt_movement_source_ref_v1(source: VerifiedReceiptSourceV1, generation: str) -> dict:
+    """Project the typed original and its capture generation for a posted change."""
+    if type(source) is not VerifiedReceiptSourceV1:
+        raise LifecycleError("Exact typed receipt source required")
+    material = asdict(source)
+    VerifiedReceiptSourceV1(**material)
+    reference = {
+        "format": RECEIPT_SOURCE_REF,
+        "generation": generation,
+        "source_sha256": digest(material),
+        **{key: material[key] for key in _RECEIPT_SOURCE_FIELDS},
+    }
+    _validate_receipt_source_ref(reference)
+    return reference
+
+
+_RECEIPT_SOURCE_FIELDS = (
+    "evidence_id",
+    "principal_id",
+    "client_id",
+    "source_key",
+    "original_sha256",
+    "source_timestamp",
+)
+
+
+def _validate_receipt_source_ref(reference):
+    exact(
+        reference,
+        {*_RECEIPT_SOURCE_FIELDS, "format", "generation", "source_sha256"},
+        "receipt movement source reference",
+    )
+    for key in ("evidence_id", "principal_id", "client_id", "source_key"):
+        value = reference[key]
+        if type(value) is not str or not 0 < len(value.encode()) <= 512:
+            raise LifecycleError("Invalid typed receipt source identity")
+    if (
+        not reference["source_key"].startswith("receipt:v1:")
+        or reference["source_key"] == "receipt:v1:"
+        or type(reference["source_timestamp"]) is not int
+        or not 0 < reference["source_timestamp"] < 2**63
+        or type(reference["generation"]) is not str
+        or not 0 < len(reference["generation"]) <= 256
+    ):
+        raise LifecycleError("Invalid receipt source key, time or capture generation")
+    sha(reference["original_sha256"])
+    sha(reference["source_sha256"])
+
+
 @dataclass(frozen=True)
 class ExpectedMovementInvocationV1:
     binding: RuntimeBinding
@@ -82,6 +139,16 @@ class ExpectedMovementInvocationV1:
     reply_evidence_id: str | None = None
     expected_proposal_version: int = 0
     format: str = "finance-daily-movement-expected-v1"
+
+
+def _receipt_change_source_ref(expected):
+    if type(expected) is ExpectedMovementInvocationV1:
+        ref = strict_json(expected.instruction_link["link_json"])["target"][
+            "source_instruction_ref"
+        ]
+        if ref["format"] == RECEIPT_SOURCE_REF:
+            return ref
+    return None
 
 
 @dataclass(frozen=True)
@@ -335,11 +402,27 @@ def decode_instruction_link(value, target=None):
         raise LifecycleError("Unsupported movement instruction association")
     actual_target = material["target"]
     exact(actual_target, MovementInstructionTargetV1.__dataclass_fields__, "instruction target")
-    RuntimeBinding(**actual_target["binding"])
+    binding = RuntimeBinding(**actual_target["binding"])
     text(actual_target["source_id"], "linked source id")
     sha(actual_target["source_sha256"])
-    _reference(actual_target["source_instruction_ref"])
-    _reference(actual_target["instruction_ref"])
+    source_ref = actual_target["source_instruction_ref"]
+    reply_ref = actual_target["instruction_ref"]
+    _reference(reply_ref)
+    if type(source_ref) is dict and source_ref.get("format") == RECEIPT_SOURCE_REF:
+        _validate_receipt_source_ref(source_ref)
+        if (
+            actual_target["command_kind"] not in ("movement_correct", "movement_void")
+            or actual_target["target_fact_ref"] is None
+            or source_ref["source_sha256"] != actual_target["source_sha256"]
+            or source_ref["principal_id"] != binding.principal_id
+            or source_ref["client_id"] != binding.client_id
+            or reply_ref["evidence_id"] == source_ref["evidence_id"]
+            or reply_ref["source_key"].startswith("receipt:v1:")
+            or reply_ref["source_timestamp"] < source_ref["source_timestamp"]
+        ):
+            raise LifecycleError("Receipt changes require a posted target and separate text reply")
+    else:
+        _reference(source_ref)
     text(actual_target["record_id"], "linked record id")
     if (
         type(actual_target["command_kind"]) is not str
@@ -788,6 +871,11 @@ def compile_proposal(command, expected, *, payment_opening=False):
         raise LifecycleError(
             "Only ordinary income/expense supported; transfer/refund/fee/repayment refused"
         )
+    if (
+        f.get("kind") == "income"
+        and link["target"]["source_instruction_ref"]["format"] == RECEIPT_SOURCE_REF
+    ):
+        raise LifecycleError("Receipt expense correction must remain an expense")
     if f.get("kind") == "expense":
         missing += [k for k in ("original_amount", "original_currency") if f.get(k) is None]
     account = None
