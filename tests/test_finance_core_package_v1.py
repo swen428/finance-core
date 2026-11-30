@@ -2728,6 +2728,9 @@ def _probe_installed_pdf(
 def test_built_wheel_installs_and_runs_without_the_source_checkout(tmp_path: Path) -> None:
     """A missing package/module in either artifact must fail outside the repository."""
 
+    project = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    release_version = project["project"]["version"]
+    distribution_prefix = f"finance_core-{release_version}.dist-info"
     dist_dir = tmp_path / "dist"
     wheel_install_dir = tmp_path / "wheel-installed"
     sdist_install_dir = tmp_path / "sdist-installed"
@@ -2767,7 +2770,7 @@ def test_built_wheel_installs_and_runs_without_the_source_checkout(tmp_path: Pat
     assert len(wheels) == 1
     assert len(source_distributions) == 1
     with zipfile.ZipFile(wheels[0]) as archive:
-        wheel_identity = archive.read("finance_core-0.1.7.dist-info/WHEEL")
+        wheel_identity = archive.read(f"{distribution_prefix}/WHEEL")
         assert b"Generator: setuptools (84.1.0)\n" in wheel_identity
 
     subprocess.run(
@@ -3111,7 +3114,7 @@ def test_built_wheel_installs_and_runs_without_the_source_checkout(tmp_path: Pat
             ]
         )
         assert payload["distribution_name"] == "finance-core"
-        assert payload["distribution_version"] == "0.1.7"
+        assert payload["distribution_version"] == release_version
         assert payload["money_module"] == "finance_core.money"
         assert payload["migration_count"] == 62
         assert [int(name[:3]) for name in payload["migration_filenames"]] == list(range(1, 63))
@@ -3165,7 +3168,6 @@ def test_built_wheel_installs_and_runs_without_the_source_checkout(tmp_path: Pat
         assert missing_runtime.returncode != 0
         assert "FINANCE_RUNTIME_ROOT is required" in missing_runtime.stderr
 
-    distribution_prefix = "finance_core-0.1.7.dist-info"
     expected_package_payloads = {
         path.relative_to(REPOSITORY_ROOT).as_posix(): path.read_bytes()
         for path in (REPOSITORY_ROOT / "finance_core").rglob("*")
@@ -3209,7 +3211,7 @@ def test_built_wheel_installs_and_runs_without_the_source_checkout(tmp_path: Pat
         assert all(member.isfile() or member.isdir() for member in members)
         member_paths = [PurePosixPath(member.name) for member in members]
         assert all(not path.is_absolute() and ".." not in path.parts for path in member_paths)
-        assert {path.parts[0] for path in member_paths} == {"finance_core-0.1.7"}
+        assert {path.parts[0] for path in member_paths} == {f"finance_core-{release_version}"}
         files = [member for member in members if member.isfile()]
         observed_files = {PurePosixPath(member.name).parts[1:] for member in files}
         expected_source_files = {PurePosixPath(path).parts for path in expected_package_members}
