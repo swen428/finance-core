@@ -1954,6 +1954,168 @@ def test_ordinary_held_read_binds_approved_publication_and_refuses_promotion(
 
 
 @pytest.mark.parametrize("original", [True], indirect=True)
+def test_ordinary_write_candidate_requires_same_scope_publication_and_fresh_promotion(
+    original, tmp_path, monkeypatch
+):
+    from finance_core.lifecycle_v2.recovery import HostIsolationV1
+    from finance_core.lifecycle_v2.single_host_runtime_v1 import admit_single_host_runtime_v1
+
+    old, owner, old_service, _ = original
+    owner.close()
+    source_binding = replace(old_service.binding, environment="single-host-real")
+    registered = admit_single_host_runtime_v1(
+        old, source_binding, operation_id="source", approval_ref="approved"
+    )
+    port = DailyPort()
+    with acquire_production_owner(old) as old_owner:
+        ledger = LedgerService(
+            old_owner, port, source_binding, runtime_admission=registered, clock=lambda: NOW
+        )
+        _, _, old_review, account = create(ledger, port, DailyAccountServiceV1(ledger))
+        audit = ledger.reader().full_audit()
+        cut, path = _cut(ledger, tmp_path)
+        fence_production_instance(old, operation_id="retire", approval_ref="approved")
+
+    history_hash, publication = "a" * 64, "d" * 64
+    source = HistoricalGenerationV1(source_binding, cut, history_hash, audit["audit_sha256"])
+    approved = {}
+
+    def verifier(ref, action, request):
+        return approved.get(ref) == request if action == "restore_admit" else ref == "approved"
+
+    def audit_application(conn, exact_cut, audit_core):
+        assert conn.in_transaction and exact_cut == cut
+        assert audit_core(port, source_binding) == audit
+        return history_hash
+
+    target_root = tmp_path / "successor"
+    target_root.mkdir(mode=0o700)
+    with synthetic_config(
+        target_root,
+        monkeypatch,
+        instance_id="successor",
+        application_schema=old.application_schema,
+        verifier=verifier,
+    ) as target:
+        material = dict(
+            application_history_sha256=history_hash,
+            historical_generations=(source,),
+            ordinary_archive_sha256=publication,
+        )
+        prospective = recovery_module.ordinary_write_candidate_prepare_operation_id_v1(
+            target_binding_sha256=target.binding_sha256,
+            cut=cut,
+            application_history_sha256=history_hash,
+            historical_generations=(source,),
+            archive_sha256=publication,
+        )
+        binding = replace(source_binding, instance_id=target.instance_id, generation="next")
+        held = recovery_module.prepare_manual_single_host_restore_v1(
+            target,
+            path,
+            cut,
+            new_binding=binding,
+            operation_id=prospective,
+            approval_ref="approved",
+        )
+        snapshot = recovery_module.read_held_daily_query_snapshot_v1(
+            held, audit_application, **material
+        )
+        assert snapshot.collection.accounts[0].account_id == account.account_ref.account_id
+        with pytest.raises(LifecycleError, match="manual single-host"):
+            designate_restore_successor(
+                old, held, operation_id="wrong-mode", approval_ref="approved"
+            )
+        for wrong_binding in (
+            replace(binding, environment="single-host-synthetic"),
+            replace(binding, generation=source_binding.generation),
+            replace(binding, principal_id="another-operator"),
+        ):
+            with pytest.raises(LifecycleError, match="data scope"):
+                admit_single_host_runtime_v1(
+                    target, wrong_binding, operation_id="wrong-scope", approval_ref="approved"
+                )
+        admission = admit_single_host_runtime_v1(
+            target, binding, operation_id="register", approval_ref="approved"
+        )
+        isolation = HostIsolationV1(
+            "test-provider",
+            "old-host",
+            cut.instance_id,
+            cut.source_binding_sha256,
+            NOW,
+            "test-observation",
+            "a" * 64,
+            "stopped",
+            "disabled",
+            "keep stopped",
+        )
+        options = dict(
+            isolation=isolation,
+            runtime_admission=admission,
+            cut_observed_at=NOW,
+            accept_loss_through=NOW,
+            **material,
+        )
+
+        def promote(**overrides):
+            return promote_manual_single_host_restore_v1(
+                held,
+                operation_id="promote",
+                approval_ref="final",
+                port=None,
+                binding=binding,
+                audit_application_history=audit_application,
+                **(options | overrides),
+            )
+
+        for overrides in (
+            {"ordinary_archive_sha256": None},
+            {"ordinary_archive_sha256": "c" * 64},
+            {"application_history_sha256": "b" * 64},
+            {"historical_generations": ()},
+            {"isolation": None},
+        ):
+            with pytest.raises(LifecycleError):
+                promote(**overrides)
+        with pytest.raises(InstanceAdmissionError, match="approval"):
+            promote()
+        assert inspect_instance_admission(target)["state"] == "RESTORE_HELD"
+        context = recovery_module.manual_single_host_promotion_context_v1(held, **options)
+        assert context["ordinary_archive_sha256"] == publication
+        approved["final"] = authority._digest(
+            {
+                "binding": target._binding,
+                "action": "restore_admit",
+                "context": {
+                    "operation_id": "promote",
+                    "before_sha256": authority._digest(authority._state(target)),
+                    "context": context,
+                },
+            }
+        )
+        assert promote()["state"] == "ACTIVE"
+        assert promote()["state"] == "ACTIVE"
+        new_port = DailyPort()
+        new_port.sources.clear()
+        new_port.add_source("source2", "Create another MYR bank account")
+        with acquire_production_owner(target) as new_owner:
+            ledger = LedgerService(
+                new_owner,
+                new_port,
+                binding,
+                runtime_admission=admission,
+                historical_evidence=(HistoricalEvidenceV1(source, port),),
+                clock=lambda: NOW,
+            )
+            daily = DailyAccountServiceV1(ledger)
+            with pytest.raises(LifecycleError):
+                daily.confirm(old_review.review_id, "action1", "confirm1")
+            create(ledger, new_port, daily, suffix="2")
+            assert ledger.reader().full_audit()["fact_version_count"] == 2
+
+
+@pytest.mark.parametrize("original", [True], indirect=True)
 def test_manual_recovery_reads_original_accounts_and_posts_with_new_generation(
     original, tmp_path, monkeypatch
 ):

@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from finance_core.instance_admission.authority import (
+    _ORDINARY_WRITE_PREPARE_PREFIX,
     _RUNTIME_ACTION,
     InstanceAdmissionError,
     TrustedInstanceConfig,
@@ -123,13 +124,17 @@ def admit_single_host_runtime_v1(
     with _control(config) as control:
         state = _state(config)
         record = _record(config, state)
-        if any(
-            entry["action"] == "restore_prepare"
-            and entry["binding"] == config.binding_sha256
-            and entry["operation_id"].startswith(_ORDINARY_HELD_READ_PREFIX)
-            for entry in state["history"]
-        ):
-            raise LifecycleError("Ordinary archive preparation is read-only")
+        for entry in state["history"]:
+            if entry["action"] != "restore_prepare" or entry["binding"] != config.binding_sha256:
+                continue
+            if entry["operation_id"].startswith(_ORDINARY_HELD_READ_PREFIX):
+                raise LifecycleError("Ordinary archive preparation is read-only")
+            if entry["operation_id"].startswith(_ORDINARY_WRITE_PREPARE_PREFIX):
+                prepared = entry["recovery_context"]["runtime_binding"]
+                if material != (prepared | {"environment": "single-host-real"}):
+                    raise LifecycleError(
+                        "Ordinary archive registration requires its prepared binding and data scope"
+                    )
         entries = _runtime_entries(state, config)
         if entries:
             entry = entries[0]
