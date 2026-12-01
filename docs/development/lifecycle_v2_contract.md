@@ -283,6 +283,10 @@ the ordinary single-host environment. This check runs before reserving a
 successor. A matching retry of an authenticated pending or completed admission
 uses its recorded context, including for admissions created under older rules.
 Existing fencing still governs whether that generation can write.
+An existing authenticated live designation or its isolation receipt also keeps
+the previously selected successor usable when an old preparation identifier
+matches the new naming scheme. A new live designation cannot select a target
+prepared with that scheme.
 
 After the old writer is fenced and has actually released its lifetime owner,
 `designate_restore_successor` compares the entire source cut against the actual

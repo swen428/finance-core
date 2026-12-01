@@ -586,8 +586,6 @@ def designate_restore_successor(
 ) -> RestoreDesignation:
     if restored.restore_prepare_operation_id.startswith(_ORDINARY_HELD_READ_PREFIX):
         raise LifecycleError("Ordinary archive preparation is read-only")
-    if _is_ordinary_write_prepare_id(restored.restore_prepare_operation_id):
-        raise LifecycleError("Ordinary archive needs manual single-host promotion")
     target = None
     if old_config.control_root == restored.config.control_root:
         # A designation pending in this shared root also blocks ordinary target
@@ -660,6 +658,8 @@ def designate_restore_successor(
                     ):
                         return designation
                     raise LifecycleError("Old binding already designated one successor")
+                if _is_ordinary_write_prepare_id(restored.restore_prepare_operation_id):
+                    raise LifecycleError("Ordinary archive needs manual single-host promotion")
             record = _record(old_config, state)
             if record["state"] != "FENCED" or state["current"] != old_config.binding_sha256:
                 raise LifecycleError("Old writer is not the exact fenced current authority")
@@ -1108,8 +1108,9 @@ def _promote_context(
                 raise LifecycleError("Ordinary archive preparation is read-only")
             if (
                 pending is None
+                and manual
                 and _is_ordinary_write_prepare_id(restored.restore_prepare_operation_id)
-                and (not manual or "ordinary_archive_sha256" not in context)
+                and "ordinary_archive_sha256" not in context
             ):
                 raise LifecycleError("Ordinary archive needs its approved manual promotion")
             # Exact completed and pending operations were authenticated above.

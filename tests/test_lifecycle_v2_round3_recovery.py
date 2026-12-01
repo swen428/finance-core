@@ -127,6 +127,92 @@ def _fence(config, owner):
     owner.close()
 
 
+@pytest.mark.parametrize("route", ["live", "receipt"])
+def test_historical_live_designation_with_reserved_shape_replays_exactly(
+    original, tmp_path, monkeypatch, route
+):
+    old, owner, service, port = original
+    cut, path = _cut(service, tmp_path)
+    _fence(old, owner)
+    target, binding, held = _target(
+        tmp_path, monkeypatch, cut, path, operation="ordinary-write-candidate-v1-" + "a" * 64
+    )
+    with target:
+
+        def live():
+            return recovery_module.promote_restored_profile(
+                held,
+                old,
+                designation_operation_id="select",
+                designation_approval_ref="approved",
+                operation_id="promote",
+                approval_ref="approved",
+                port=port,
+                binding=binding,
+            )
+
+        with pytest.raises(LifecycleError, match="manual single-host"):
+            live()
+        signer = RecoveryAuthority("historical-recovery", b"r" * 32)
+        with pytest.raises(LifecycleError, match="manual single-host"):
+            signer.issue_old_writer_isolation(
+                old, held, operation_id="select", approval_ref="approved"
+            )
+        # The previous release accepted arbitrary preparation identifiers.
+        with patch.object(recovery_module, "_is_ordinary_write_prepare_id", return_value=False):
+            with patch.object(recovery_module, "_publish", side_effect=OSError("interrupted")):
+                with pytest.raises(OSError, match="interrupted"):
+                    designate_restore_successor(
+                        old, held, operation_id="select", approval_ref="approved"
+                    )
+        with pytest.raises(LifecycleError, match="exact recovery designation"):
+            designate_restore_successor(old, held, operation_id="another", approval_ref="approved")
+        resume_restore_designation(old, held, operation_id="select", approval_ref="approved")
+        receipt = signer.issue_old_writer_isolation(
+            old, held, operation_id="select", approval_ref="approved"
+        )
+        with pytest.raises(LifecycleError, match="signature"):
+            RecoveryAuthority(signer.namespace, b"x" * 32).verify_old_writer_isolation(
+                receipt, held
+            )
+
+        def promote():
+            if route == "live":
+                return live()
+            return promote_with_isolation_receipt(
+                held,
+                receipt,
+                signer,
+                operation_id="promote",
+                approval_ref="approved",
+                port=port,
+                binding=binding,
+            )
+
+        with patch.object(
+            recovery_module, "_publish", side_effect=OSError("interrupted admission")
+        ):
+            with pytest.raises(OSError, match="interrupted admission"):
+                promote()
+        original_route = (
+            {"old_config": old}
+            if route == "live"
+            else {"receipt": receipt, "recovery_authority": signer}
+        )
+        resumed = resume_restore_promotion(
+            held,
+            operation_id="promote",
+            approval_ref="approved",
+            port=port,
+            binding=binding,
+            **original_route,
+        )
+        assert resumed["state"] == "ACTIVE"
+        before = authority._state(target)
+        assert promote()["state"] == "ACTIVE"
+        assert authority._state(target) == before
+
+
 def test_v3_cut_and_receipt_roundtrip_rejects_historical_or_changed_target(
     original,
     tmp_path,
