@@ -267,6 +267,27 @@ Core checks the approval, full cut and original Core evidence in one
 Core-owned read-only transaction. It returns a snapshot only after that
 transaction closes. The snapshot grants no runtime admission.
 
+For an ordinary application archive intended for manual writer recovery, create
+a fresh target and obtain a separate preparation approval. Compute its operation
+with `ordinary_write_candidate_prepare_operation_id_v1`, using the exact target,
+cut, ordered ordinary generations, application history and verified archive
+publication. The prepared candidate can be queried while held. Register the new
+generation in the same data scope. Supply `ordinary_archive_sha256` and the
+approved ancestry to both manual promotion calls. Their protected transition
+binds the publication, old-host isolation and accepted loss interval to that
+candidate. The existing read-only preparation retains its original permissions.
+
+A new manual application writer also needs this publication when its registered
+target, any declared ancestor or the source verified in the held database uses
+the ordinary single-host environment. This check runs before reserving a
+successor. A matching retry of an authenticated pending or completed admission
+uses its recorded context, including for admissions created under older rules.
+Existing fencing still governs whether that generation can write.
+An existing authenticated live designation or its isolation receipt also keeps
+the previously selected successor usable when an old preparation identifier
+matches the new naming scheme. A new live designation cannot select a target
+prepared with that scheme.
+
 After the old writer is fenced and has actually released its lifetime owner,
 `designate_restore_successor` compares the entire source cut against the actual
 old database and records one exact successor for that old authority binding.

@@ -542,6 +542,28 @@ def _recovery_designation(value: object) -> bool:
 
 
 _MANUAL_RESTORE_FORMAT = "manual-single-host-restore-admit-v1"
+_ORDINARY_WRITE_PREPARE_PREFIX = "ordinary-write-candidate-v1-"
+
+
+def _is_ordinary_write_prepare_id(operation_id: str) -> bool:
+    return operation_id.startswith(_ORDINARY_WRITE_PREPARE_PREFIX) and _recovery_hash(
+        operation_id[len(_ORDINARY_WRITE_PREPARE_PREFIX) :]
+    )
+
+
+def _ordinary_write_prepare_id(
+    target_key, cut_reference, history_hash, generations_hash, archive_hash
+):
+    return _ORDINARY_WRITE_PREPARE_PREFIX + _digest(
+        {
+            "format": "ordinary-write-candidate-v1",
+            "target_binding_sha256": target_key,
+            "cut_ref": cut_reference,
+            "application_history_sha256": history_hash,
+            "historical_generations_sha256": generations_hash,
+            "archive_sha256": archive_hash,
+        }
+    )
 
 
 def _validate_manual_restore_context(context: dict[str, Any]) -> None:
@@ -562,6 +584,14 @@ def _validate_manual_restore_context(context: dict[str, Any]) -> None:
             fields,
             fields | {"historical_generations_sha256"},
             fields | {"historical_generations_sha256", "core_archive_origin_sha256"},
+            fields | {"historical_generations_sha256", "ordinary_archive_sha256"},
+        )
+        or (
+            "ordinary_archive_sha256" in context
+            and (
+                not _recovery_hash(context["ordinary_archive_sha256"])
+                or not _recovery_hash(context["application_history_sha256"])
+            )
         )
         or (
             "core_archive_origin_sha256" in context
@@ -664,6 +694,20 @@ def _validate_manual_restore_history(
     preparation = prepare.get("recovery_context")
     target = replay["instances"][key]
     runtime = registration["runtime_context"]["runtime_binding"]
+    # Old signed manual admissions could use arbitrary operation IDs.
+    # A stored publication, when present, must exactly match its preparation.
+    if "ordinary_archive_sha256" in context and (
+        runtime["environment"] != "single-host-real"
+        or prepare["operation_id"]
+        != _ordinary_write_prepare_id(
+            key,
+            context["cut_ref"],
+            context["application_history_sha256"],
+            context["historical_generations_sha256"],
+            context["ordinary_archive_sha256"],
+        )
+    ):
+        raise InstanceAdmissionError("Manual restore differs from the approved ordinary archive")
     if (
         preparation is None
         or preparation["cut_ref"] != context["cut_ref"]

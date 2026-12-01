@@ -12,6 +12,7 @@ from finance_core.instance_admission.authority import (
     _canonical,
     _control,
     _decode,
+    _is_ordinary_write_prepare_id,
     _profile,
     _record,
     _reference,
@@ -123,13 +124,6 @@ def admit_single_host_runtime_v1(
     with _control(config) as control:
         state = _state(config)
         record = _record(config, state)
-        if any(
-            entry["action"] == "restore_prepare"
-            and entry["binding"] == config.binding_sha256
-            and entry["operation_id"].startswith(_ORDINARY_HELD_READ_PREFIX)
-            for entry in state["history"]
-        ):
-            raise LifecycleError("Ordinary archive preparation is read-only")
         entries = _runtime_entries(state, config)
         if entries:
             entry = entries[0]
@@ -144,6 +138,17 @@ def admit_single_host_runtime_v1(
                 raise InstanceAdmissionError("Runtime registration requires exact original retry")
             _verify_record_database(config, record, control)
             return _admission_from_entry(entry)
+        for entry in state["history"]:
+            if entry["action"] != "restore_prepare" or entry["binding"] != config.binding_sha256:
+                continue
+            if entry["operation_id"].startswith(_ORDINARY_HELD_READ_PREFIX):
+                raise LifecycleError("Ordinary archive preparation is read-only")
+            if _is_ordinary_write_prepare_id(entry["operation_id"]):
+                prepared = entry["recovery_context"]["runtime_binding"]
+                if material != (prepared | {"environment": "single-host-real"}):
+                    raise LifecycleError(
+                        "Ordinary archive registration requires its prepared binding and data scope"
+                    )
         if record["state"] not in {"PREPARED", "RESTORE_HELD", "ACTIVE"}:
             raise InstanceAdmissionError("Fenced instance cannot register runtime")
         _verify_record_database(config, record, control, require_no_pending_finalization=True)
