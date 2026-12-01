@@ -277,6 +277,13 @@ approved ancestry to both manual promotion calls. Their protected transition
 binds the publication, old-host isolation and accepted loss interval to that
 candidate. The existing read-only preparation retains its original permissions.
 
+A new manual application writer also needs this publication when its registered
+target, any declared ancestor or the source verified in the held database uses
+the ordinary single-host environment. This check runs before reserving a
+successor. A matching retry of an authenticated pending or completed admission
+uses its recorded context, including for admissions created under older rules.
+Existing fencing still governs whether that generation can write.
+
 After the old writer is fenced and has actually released its lifetime owner,
 `designate_restore_successor` compares the entire source cut against the actual
 old database and records one exact successor for that old authority binding.

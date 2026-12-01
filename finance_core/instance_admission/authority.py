@@ -545,6 +545,12 @@ _MANUAL_RESTORE_FORMAT = "manual-single-host-restore-admit-v1"
 _ORDINARY_WRITE_PREPARE_PREFIX = "ordinary-write-candidate-v1-"
 
 
+def _is_ordinary_write_prepare_id(operation_id: str) -> bool:
+    return operation_id.startswith(_ORDINARY_WRITE_PREPARE_PREFIX) and _recovery_hash(
+        operation_id[len(_ORDINARY_WRITE_PREPARE_PREFIX) :]
+    )
+
+
 def _ordinary_write_prepare_id(
     target_key, cut_reference, history_hash, generations_hash, archive_hash
 ):
@@ -688,19 +694,17 @@ def _validate_manual_restore_history(
     preparation = prepare.get("recovery_context")
     target = replay["instances"][key]
     runtime = registration["runtime_context"]["runtime_binding"]
-    ordinary_write = prepare["operation_id"].startswith(_ORDINARY_WRITE_PREPARE_PREFIX)
-    if ordinary_write != ("ordinary_archive_sha256" in context) or (
-        ordinary_write
-        and (
-            runtime["environment"] != "single-host-real"
-            or prepare["operation_id"]
-            != _ordinary_write_prepare_id(
-                key,
-                context["cut_ref"],
-                context["application_history_sha256"],
-                context["historical_generations_sha256"],
-                context["ordinary_archive_sha256"],
-            )
+    # Old signed manual admissions could use arbitrary operation IDs.
+    # A stored publication, when present, must exactly match its preparation.
+    if "ordinary_archive_sha256" in context and (
+        runtime["environment"] != "single-host-real"
+        or prepare["operation_id"]
+        != _ordinary_write_prepare_id(
+            key,
+            context["cut_ref"],
+            context["application_history_sha256"],
+            context["historical_generations_sha256"],
+            context["ordinary_archive_sha256"],
         )
     ):
         raise InstanceAdmissionError("Manual restore differs from the approved ordinary archive")

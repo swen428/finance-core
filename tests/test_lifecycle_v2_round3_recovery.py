@@ -1954,8 +1954,9 @@ def test_ordinary_held_read_binds_approved_publication_and_refuses_promotion(
 
 
 @pytest.mark.parametrize("original", [True], indirect=True)
+@pytest.mark.parametrize("interruption", ["before-publish", "after-publish"])
 def test_ordinary_write_candidate_requires_same_scope_publication_and_fresh_promotion(
-    original, tmp_path, monkeypatch
+    original, tmp_path, monkeypatch, interruption
 ):
     from finance_core.lifecycle_v2.recovery import HostIsolationV1
     from finance_core.lifecycle_v2.single_host_runtime_v1 import admit_single_host_runtime_v1
@@ -1981,7 +1982,7 @@ def test_ordinary_write_candidate_requires_same_scope_publication_and_fresh_prom
     approved = {}
 
     def verifier(ref, action, request):
-        return approved.get(ref) == request if action == "restore_admit" else ref == "approved"
+        return approved.get((ref, action)) == request
 
     def audit_application(conn, exact_cut, audit_core):
         assert conn.in_transaction and exact_cut == cut
@@ -2010,14 +2011,55 @@ def test_ordinary_write_candidate_requires_same_scope_publication_and_fresh_prom
             archive_sha256=publication,
         )
         binding = replace(source_binding, instance_id=target.instance_id, generation="next")
-        held = recovery_module.prepare_manual_single_host_restore_v1(
-            target,
-            path,
-            cut,
-            new_binding=binding,
-            operation_id=prospective,
-            approval_ref="approved",
+
+        def grant(reference, action, operation, context, before):
+            approved[(reference, action)] = authority._digest(
+                {
+                    "binding": target._binding,
+                    "action": action,
+                    "context": {
+                        "operation_id": operation,
+                        "before_sha256": authority._digest(before),
+                        "context": context,
+                    },
+                }
+            )
+
+        prepare_context = {
+            "format": "restore-prepare-context-v1",
+            "cut_ref": cut_ref(cut),
+            "runtime_binding": asdict(replace(binding, environment="offline-synthetic")),
+            "target_binding_sha256": target.binding_sha256,
+        }
+        read_op = recovery_module.ordinary_held_read_prepare_operation_id_v1(
+            target_binding_sha256=target.binding_sha256,
+            cut=cut,
+            application_history_sha256=history_hash,
+            historical_generations=(source,),
+            archive_sha256=publication,
         )
+
+        def prepare(reference):
+            return recovery_module.prepare_manual_single_host_restore_v1(
+                target,
+                path,
+                cut,
+                new_binding=binding,
+                operation_id=prospective,
+                approval_ref=reference,
+            )
+
+        grant("read-only", "restore_prepare", read_op, prepare_context, authority._initial_state())
+        with pytest.raises(InstanceAdmissionError, match="approval"):
+            prepare("read-only")
+        grant(
+            "writer-prep",
+            "restore_prepare",
+            prospective,
+            prepare_context,
+            authority._initial_state(),
+        )
+        held = prepare("writer-prep")
         snapshot = recovery_module.read_held_daily_query_snapshot_v1(
             held, audit_application, **material
         )
@@ -2035,8 +2077,19 @@ def test_ordinary_write_candidate_requires_same_scope_publication_and_fresh_prom
                 admit_single_host_runtime_v1(
                     target, wrong_binding, operation_id="wrong-scope", approval_ref="approved"
                 )
+        with pytest.raises(InstanceAdmissionError, match="approval"):
+            admit_single_host_runtime_v1(
+                target, binding, operation_id="register", approval_ref="writer-prep"
+            )
+        grant(
+            "registration",
+            "single_host_runtime_admit_v1",
+            "register",
+            {"format": "single-host-runtime-admission-v1", "runtime_binding": asdict(binding)},
+            authority._state(target),
+        )
         admission = admit_single_host_runtime_v1(
-            target, binding, operation_id="register", approval_ref="approved"
+            target, binding, operation_id="register", approval_ref="registration"
         )
         isolation = HostIsolationV1(
             "test-provider",
@@ -2083,17 +2136,27 @@ def test_ordinary_write_candidate_requires_same_scope_publication_and_fresh_prom
         assert inspect_instance_admission(target)["state"] == "RESTORE_HELD"
         context = recovery_module.manual_single_host_promotion_context_v1(held, **options)
         assert context["ordinary_archive_sha256"] == publication
-        approved["final"] = authority._digest(
-            {
-                "binding": target._binding,
-                "action": "restore_admit",
-                "context": {
-                    "operation_id": "promote",
-                    "before_sha256": authority._digest(authority._state(target)),
-                    "context": context,
-                },
-            }
-        )
+        grant("final", "restore_admit", "promote", context, authority._state(target))
+        if interruption == "before-publish":
+            failure = patch.object(recovery_module, "_publish", side_effect=OSError("interrupted"))
+        else:
+            original_unlink = authority.os.unlink
+
+            def stop_before_cleanup(filename, *args, **kwargs):
+                if filename == PENDING_FILENAME:
+                    raise OSError("interrupted")
+                return original_unlink(filename, *args, **kwargs)
+
+            failure = patch.object(authority.os, "unlink", side_effect=stop_before_cleanup)
+        with failure, pytest.raises(OSError, match="interrupted"):
+            promote()
+        pending = target.control_root / PENDING_FILENAME
+        pending_record = pending.read_bytes()
+        with pytest.raises(InstanceAdmissionError, match="pending"):
+            acquire_production_owner(target)
+        with pytest.raises(LifecycleError):
+            promote(ordinary_archive_sha256="e" * 64)
+        assert pending.read_bytes() == pending_record
         assert promote()["state"] == "ACTIVE"
         assert promote()["state"] == "ACTIVE"
         new_port = DailyPort()
@@ -3173,3 +3236,243 @@ def test_detached_archive_file_close_unknown_retains_the_original_file(original,
         assert retained == [(None, archive_body)]
         assert os.fstat(physical_file.fileno()).st_ino == path.stat().st_ino
         assert events == (["sqlite", "file"] if phase == "after-sqlite" else ["file"])
+
+
+def _generic_application_promotion(
+    original,
+    tmp_path,
+    monkeypatch,
+    *,
+    source_environment,
+    target_environment,
+    include_ancestry=False,
+    prepare_operation="generic-prepare",
+):
+    from finance_core.lifecycle_v2.single_host_runtime_v1 import admit_single_host_runtime_v1
+
+    old, owner, original_service, _ = original
+    owner.close()
+    source_binding = replace(original_service.binding, environment=source_environment)
+    source_admission = admit_single_host_runtime_v1(
+        old, source_binding, operation_id="source-registration", approval_ref="approved"
+    )
+    port = DailyPort()
+    with acquire_production_owner(old) as source_owner:
+        service = LedgerService(
+            source_owner,
+            port,
+            source_binding,
+            runtime_admission=source_admission,
+            clock=lambda: NOW,
+        )
+        create(service, port, DailyAccountServiceV1(service))
+        audit = service.reader().full_audit()
+        cut, path = _cut(service, tmp_path)
+        fence_production_instance(old, operation_id="source-fence", approval_ref="approved")
+
+    observed_audits = []
+    history_hash = authority._digest(["synthetic application archive"])
+
+    def audit_application(connection, exact_cut, audit_core):
+        assert exact_cut == cut and connection.in_transaction
+        assert connection.execute("PRAGMA query_only").fetchone()[0] == 1
+        observed_audits.append(source_binding.environment)
+        assert audit_core(port, source_binding) == audit
+        return history_hash
+
+    approval_ref = "promotion-approval"
+    approved = {}
+
+    def verifier(reference, action, request_digest):
+        if action == "restore_admit":
+            return approved.get(reference) == request_digest
+        return reference == "approved"
+
+    root = tmp_path / "generic-successor"
+    root.mkdir(mode=0o700)
+    target = synthetic_config(
+        root,
+        monkeypatch,
+        instance_id="generic-successor",
+        application_schema=old.application_schema,
+        verifier=verifier,
+    )
+    binding = replace(
+        source_binding,
+        instance_id=target.instance_id,
+        generation="successor",
+        environment=target_environment,
+    )
+    held = recovery_module.prepare_manual_single_host_restore_v1(
+        target,
+        path,
+        cut,
+        new_binding=binding,
+        operation_id=prepare_operation,
+        approval_ref="approved",
+    )
+    admission = admit_single_host_runtime_v1(
+        target, binding, operation_id="successor-registration", approval_ref="approved"
+    )
+    source = HistoricalGenerationV1(source_binding, cut, history_hash, audit["audit_sha256"])
+    evidence = dict(
+        isolation=recovery_module.HostIsolationV1(
+            "synthetic-provider",
+            "old-host",
+            cut.instance_id,
+            cut.source_binding_sha256,
+            NOW,
+            "source-fence",
+            "a" * 64,
+            "stopped",
+            "restart disabled",
+            "keep disabled",
+        ),
+        runtime_admission=admission,
+        cut_observed_at=NOW,
+        accept_loss_through=NOW,
+        application_history_sha256=history_hash,
+        historical_generations=(source,) if include_ancestry else (),
+    )
+    operation_id = "generic-activation"
+    context = recovery_module.manual_single_host_promotion_context_v1(held, **evidence)
+    approved[approval_ref] = authority._digest(
+        {
+            "binding": target._binding,
+            "action": "restore_admit",
+            "context": {
+                "operation_id": operation_id,
+                "before_sha256": authority._digest(authority._state(target)),
+                "context": context,
+            },
+        }
+    )
+    kwargs = dict(
+        **evidence,
+        operation_id=operation_id,
+        approval_ref=approval_ref,
+        port=None,
+        binding=binding,
+        audit_application_history=audit_application,
+    )
+    return target, held, kwargs, context, observed_audits
+
+
+@pytest.mark.parametrize("original", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("source_environment", "target_environment", "include_ancestry", "expected_audits"),
+    [
+        ("single-host-synthetic", "single-host-real", False, []),
+        ("single-host-real", "single-host-synthetic", False, ["single-host-real"]),
+        ("single-host-real", "single-host-synthetic", True, []),
+    ],
+    ids=["real-target", "real-source-in-guarded-audit", "explicit-real-ancestor"],
+)
+def test_generic_application_promotion_rejects_unbound_real_archive(
+    original,
+    tmp_path,
+    monkeypatch,
+    source_environment,
+    target_environment,
+    include_ancestry,
+    expected_audits,
+):
+    target, held, kwargs, context, observed_audits = _generic_application_promotion(
+        original,
+        tmp_path,
+        monkeypatch,
+        source_environment=source_environment,
+        target_environment=target_environment,
+        include_ancestry=include_ancestry,
+    )
+    with target:
+        assert "ordinary_archive_sha256" not in context
+        before = authority._state(target)
+        with pytest.raises(LifecycleError, match="approved publication"):
+            promote_manual_single_host_restore_v1(held, **kwargs)
+        assert observed_audits == expected_audits
+        assert authority._state(target) == before
+        assert inspect_instance_admission(target)["state"] == "RESTORE_HELD"
+        assert not (target.control_root / PENDING_FILENAME).exists()
+        with pytest.raises(InstanceAdmissionError, match="Owner requires"):
+            acquire_production_owner(target)
+
+
+@pytest.mark.parametrize("original", [True], indirect=True)
+@pytest.mark.parametrize("historical_state", ["pending", "active", "fenced"])
+@pytest.mark.parametrize(
+    "prepare_operation",
+    ["old-generic-prepare", "ordinary-write-candidate-v1-" + "9" * 64],
+    ids=["generic-id", "reserved-shape-id"],
+)
+def test_preexisting_signed_generic_application_promotion_replays_only_exact_request(
+    original,
+    tmp_path,
+    monkeypatch,
+    historical_state,
+    prepare_operation,
+):
+    target, held, kwargs, context, observed_audits = _generic_application_promotion(
+        original,
+        tmp_path,
+        monkeypatch,
+        source_environment="single-host-real",
+        target_environment="single-host-real",
+        include_ancestry=True,
+        prepare_operation=prepare_operation,
+    )
+    with target:
+        assert "ordinary_archive_sha256" not in context
+        # Persist the signed pre-publication-field transition in its original wire format.
+        with authority._control(target):
+            before = authority._state(target)
+            after = json.loads(canonical(before))
+            authority._record(target, after).update(
+                state="ACTIVE", admission=kwargs["operation_id"]
+            )
+            after["current"] = target.binding_sha256
+            authority._transition(
+                target,
+                before,
+                after,
+                action="restore_admit",
+                operation_id=kwargs["operation_id"],
+                approval_ref=kwargs["approval_ref"],
+                context=context,
+                defer_publish=historical_state == "pending",
+            )
+        if historical_state == "fenced":
+            fence_production_instance(
+                target, operation_id="successor-fence", approval_ref="approved"
+            )
+
+        held = recovery_module.reopen_manual_single_host_restore_v1(
+            target, held.cut, kwargs["binding"], prepare_operation_id=prepare_operation
+        )
+        state_path = target.control_root / authority.STATE_FILENAME
+        pending_path = target.control_root / PENDING_FILENAME
+        previous_state = state_path.read_bytes()
+        previous_pending = pending_path.read_bytes() if historical_state == "pending" else None
+        for change in (
+            {"operation_id": "another-operation"},
+            {"approval_ref": "another-approval"},
+            {"isolation": replace(kwargs["isolation"], evidence_sha256="b" * 64)},
+        ):
+            with pytest.raises((LifecycleError, InstanceAdmissionError)):
+                promote_manual_single_host_restore_v1(held, **(kwargs | change))
+            assert state_path.read_bytes() == previous_state
+            if previous_pending is None:
+                assert not pending_path.exists()
+            else:
+                assert pending_path.read_bytes() == previous_pending
+        assert observed_audits == []
+
+        expected_state = "FENCED" if historical_state == "fenced" else "ACTIVE"
+        assert promote_manual_single_host_restore_v1(held, **kwargs)["state"] == expected_state
+        assert observed_audits == (["single-host-real"] if historical_state == "pending" else [])
+        assert not pending_path.exists()
+        assert inspect_instance_admission(target)["state"] == expected_state
+        published = authority._state(target)
+        assert sum(entry["action"] == "restore_admit" for entry in published["history"]) == 1
+        assert promote_manual_single_host_restore_v1(held, **kwargs)["state"] == expected_state
+        assert authority._state(target) == published

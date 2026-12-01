@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol, TypeVar, cast
 from finance_core.instance_admission import TrustedInstanceConfig, prepare_production_profile
 from finance_core.instance_admission.authority import (
     _MANUAL_RESTORE_FORMAT,
-    _ORDINARY_WRITE_PREPARE_PREFIX,
     OWNER_LOCK_FILENAME,
     PENDING_FILENAME,
     STATE_FILENAME,
@@ -28,6 +27,7 @@ from finance_core.instance_admission.authority import (
     _decode,
     _digest,
     _exists,
+    _is_ordinary_write_prepare_id,
     _Lock,
     _logical_database_digest,
     _ordinary_write_prepare_id,
@@ -586,7 +586,7 @@ def designate_restore_successor(
 ) -> RestoreDesignation:
     if restored.restore_prepare_operation_id.startswith(_ORDINARY_HELD_READ_PREFIX):
         raise LifecycleError("Ordinary archive preparation is read-only")
-    if restored.restore_prepare_operation_id.startswith(_ORDINARY_WRITE_PREPARE_PREFIX):
+    if _is_ordinary_write_prepare_id(restored.restore_prepare_operation_id):
         raise LifecycleError("Ordinary archive needs manual single-host promotion")
     target = None
     if old_config.control_root == restored.config.control_root:
@@ -1106,10 +1106,34 @@ def _promote_context(
             locked_target, _ = _target_from_state(restored, before, allow_completed=True)
             if restored.restore_prepare_operation_id.startswith(_ORDINARY_HELD_READ_PREFIX):
                 raise LifecycleError("Ordinary archive preparation is read-only")
-            if restored.restore_prepare_operation_id.startswith(
-                _ORDINARY_WRITE_PREPARE_PREFIX
-            ) and (not manual or "ordinary_archive_sha256" not in context):
+            if (
+                pending is None
+                and _is_ordinary_write_prepare_id(restored.restore_prepare_operation_id)
+                and (not manual or "ordinary_archive_sha256" not in context)
+            ):
                 raise LifecycleError("Ordinary archive needs its approved manual promotion")
+            # Exact completed and pending operations were authenticated above.
+            # Tighten new admissions without reinterpreting a recorded transition.
+            unbound_application = (
+                pending is None
+                and manual
+                and config.application_schema is not None
+                and "ordinary_archive_sha256" not in context
+            )
+            if unbound_application:
+                registered_target = next(
+                    entry
+                    for entry in before["history"]
+                    if entry["entry_sha256"] == context["runtime_entry_sha256"]
+                )
+                if registered_target["runtime_context"]["runtime_binding"][
+                    "environment"
+                ] == "single-host-real" or any(
+                    g.binding.environment == "single-host-real" for g in historical_generations
+                ):
+                    raise LifecycleError(
+                        "Ordinary application recovery needs its approved publication"
+                    )
             if locked_target != target:
                 raise LifecycleError("Target changed before protected recovery admission")
             if record["state"] != "RESTORE_HELD" or record["maintenance"] is not None:
@@ -1164,6 +1188,7 @@ def _promote_context(
                         context["application_history_sha256"],
                         historical_generations,
                         legacy_verifier=legacy_verifier,
+                        reject_ordinary_source=unbound_application,
                     )
                 if manual:
                     _require_archive_transaction(conn, restored.cut.database_sha256)
@@ -1211,6 +1236,7 @@ def _audit_held_application_history(
     historical_generations,
     *,
     legacy_verifier=None,
+    reject_ordinary_source=False,
 ) -> dict[str, Any]:
     """Validate the held application and Core evidence in the guarded target read."""
     from .reader import audit_evidence_connection
@@ -1234,6 +1260,8 @@ def _audit_held_application_history(
             != (restored.cut.instance_id, restored.cut.generation)
         ):
             raise LifecycleError("Manual restore needs exact historical Core evidence")
+        if reject_ordinary_source and historical_binding.environment == "single-host-real":
+            raise LifecycleError("Ordinary application recovery needs its approved publication")
         if historical_generations:
             _verify_event_anchors(conn, historical_generations)
             if (
@@ -1370,15 +1398,15 @@ def read_held_daily_query_snapshot_v1(
         historical_generations, restored.new_binding, restored.cut, application_history_sha256
     )
     ordinary_preparation = restored.restore_prepare_operation_id.startswith(
-        (_ORDINARY_HELD_READ_PREFIX, _ORDINARY_WRITE_PREPARE_PREFIX)
-    )
+        _ORDINARY_HELD_READ_PREFIX
+    ) or _is_ordinary_write_prepare_id(restored.restore_prepare_operation_id)
     if ordinary_archive_sha256 is None:
         if ordinary_preparation or any(
             item.binding.environment not in {"offline-synthetic", "single-host-synthetic"}
             for item in historical_generations
         ):
             raise LifecycleError("Held daily read requires synthetic source evidence")
-    elif restored.restore_prepare_operation_id.startswith(_ORDINARY_WRITE_PREPARE_PREFIX):
+    elif _is_ordinary_write_prepare_id(restored.restore_prepare_operation_id):
         if (
             restored.restore_prepare_operation_id
             != ordinary_write_candidate_prepare_operation_id_v1(
@@ -1553,13 +1581,9 @@ def manual_single_host_promotion_context_v1(
     """Describe the exact evidence and target that the trusted approver must verify."""
     if restored.restore_prepare_operation_id.startswith(_ORDINARY_HELD_READ_PREFIX):
         raise LifecycleError("Ordinary archive preparation is read-only")
-    ordinary_write = restored.restore_prepare_operation_id.startswith(
-        _ORDINARY_WRITE_PREPARE_PREFIX
-    )
-    if ordinary_write or ordinary_archive_sha256 is not None:
+    if ordinary_archive_sha256 is not None:
         if (
-            not ordinary_write
-            or ordinary_archive_sha256 is None
+            not _is_ordinary_write_prepare_id(restored.restore_prepare_operation_id)
             or application_history_sha256 is None
             or type(runtime_admission) is not SingleHostRuntimeAdmissionV1
             or runtime_admission.binding.environment != "single-host-real"
